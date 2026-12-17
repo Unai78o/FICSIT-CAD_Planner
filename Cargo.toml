@@ -1,0 +1,16 @@
+[package]
+name = "satisfactory-planner"
+version = "0.1.0"
+edition = "2021"
+description = "Planificador ultraligero y auto-optimizador de fábricas para Satisfactory sobre cuadrícula de cimientos 8x8m"
+
+[dependencies]
+eframe = "0.29.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
