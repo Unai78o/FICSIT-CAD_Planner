@@ -779,6 +779,16 @@ pub fn power_at_clock(kind: BuildingKind, clock_pct: f32) -> f32 {
     }
 }
 
+pub fn power_shards_for_clock(clock_pct: f32) -> u32 {
+    if clock_pct <= 100.01 {
+        0
+    } else {
+        (((clock_pct - 100.0 - 0.005).max(0.0)) / 50.0)
+            .ceil()
+            .clamp(1.0, 3.0) as u32
+    }
+}
+
 pub fn add_foundation_cost(totals: &mut BTreeMap<String, u32>, foundation_count: usize) {
     if foundation_count > 0 {
         *totals.entry("Concrete".to_string()).or_insert(0) += (foundation_count as u32) * 5;

@@ -10,7 +10,7 @@ An ultralight desktop CAD blueprint planner and factory auto-optimizer built in 
   - Enforces a straight `>= 1 m` stub out of machine ports before turning.
   - Prevents belts from clipping through machines and avoids overlapping belts unless a bridge crossing makes the layout significantly more compact.
 - **Factory Auto-Optimizer**:
-  - Choose one or multiple target outputs (`/min`), allowed buildings, node purity, max belt tier, and symmetric underclocking for minimum MW power draw.
+  - Choose one or multiple target outputs (`/min`), allowed buildings, node purity, max belt tier, symmetric underclocking for minimum MW power draw, and **prioritized Overclocking (Power Shards)** (assigning shards to resource Miners first, capped by max belt, then production machines).
   - Automatically computes machine counts, clock percentages, splitters/mergers, foundations, belts, and generates a clean non-overlapping layout.
 - **Inspector, Net Item Balance & Total BOM** in real time.
 - **Portable JSON Blueprints** saved in `blueprints/` next to the executable.

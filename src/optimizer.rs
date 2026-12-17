@@ -1,7 +1,7 @@
 use crate::blueprint::{BeltSegment, Blueprint, PlacedBuilding, Rotation};
 use crate::game_data::{
-    default_recipe_for_item, power_at_clock, recipe_by_id, BeltTier, BuildingKind, ItemId,
-    NodePurity, RecipeId, FOUNDATION_SIZE_M,
+    default_recipe_for_item, power_at_clock, power_shards_for_clock, recipe_by_id, BeltTier,
+    BuildingKind, ItemId, NodePurity, RecipeId, FOUNDATION_SIZE_M,
 };
 use crate::router::{route_belt, PortAnchor};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,6 +14,8 @@ pub struct OptimizerConfig {
     pub node_purity: NodePurity,
     pub max_belt: BeltTier,
     pub underclock_symmetric: bool,
+    pub use_overclock: bool,
+    pub max_power_shards: Option<u32>,
     pub use_cast_screw: bool,
     pub include_miners: bool,
     pub include_containers: bool,
@@ -32,6 +34,8 @@ impl Default for OptimizerConfig {
             node_purity: NodePurity::Normal,
             max_belt: BeltTier::Mk1,
             underclock_symmetric: true,
+            use_overclock: false,
+            max_power_shards: None,
             use_cast_screw: false,
             include_miners: true,
             include_containers: true,
@@ -48,6 +52,8 @@ pub struct StageNodeSummary {
     pub required_rate: f32,
     pub machine_count: usize,
     pub clock_pct: f32,
+    pub machine_clocks: Vec<f32>,
+    pub power_shards: u32,
     pub power_mw: f32,
     pub power_100_mw: f32,
 }
@@ -59,6 +65,7 @@ pub struct OptimizationResult {
     pub raw_inputs: BTreeMap<ItemId, f32>,
     pub total_power_mw: f32,
     pub total_power_100_mw: f32,
+    pub total_power_shards: u32,
     pub warnings: Vec<String>,
 }
 
@@ -67,6 +74,8 @@ pub fn preset_configs(
     purity: NodePurity,
     max_belt: BeltTier,
     underclock_symmetric: bool,
+    use_overclock: bool,
+    max_power_shards: Option<u32>,
 ) -> Vec<(&'static str, OptimizerConfig)> {
     vec![
         (
@@ -78,6 +87,8 @@ pub fn preset_configs(
                 node_purity: purity,
                 max_belt,
                 underclock_symmetric,
+                use_overclock,
+                max_power_shards,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -96,6 +107,8 @@ pub fn preset_configs(
                 node_purity: purity,
                 max_belt,
                 underclock_symmetric,
+                use_overclock,
+                max_power_shards,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -110,6 +123,8 @@ pub fn preset_configs(
                 node_purity: purity,
                 max_belt,
                 underclock_symmetric,
+                use_overclock,
+                max_power_shards,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -124,6 +139,8 @@ pub fn preset_configs(
                 node_purity: purity,
                 max_belt,
                 underclock_symmetric,
+                use_overclock,
+                max_power_shards,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -266,8 +283,11 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         recipe_id: RecipeId,
         building: BuildingKind,
         rate: f32,
+        exact: f32,
+        max_clock_pct: f32,
         count: usize,
-        clock_pct: f32,
+        clocks: Vec<f32>,
+        shards: u32,
         slot_w: f32,
         machine_h: f32,
         group_w: f32,
@@ -300,22 +320,11 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
             } else {
                 100.0
             };
-
-            let power_mw = count as f32 * power_at_clock(building, clock_pct);
-            let power_100_mw = count as f32 * building.base_power_mw();
-            total_power_mw += power_mw;
-            total_power_100_mw += power_100_mw;
-
-            stages.push(StageNodeSummary {
-                recipe_id,
-                item,
-                building,
-                required_rate: rate,
-                machine_count: count,
-                clock_pct,
-                power_mw,
-                power_100_mw,
-            });
+            let max_clock_pct = if building == BuildingKind::MinerMk1 {
+                ((cfg.max_belt.capacity_per_min() / base_out) * 100.0).clamp(100.0, 250.0)
+            } else {
+                250.0
+            };
 
             let (mw, mh) = building.size_m();
             let slot_w = (((mw + 2.0) / 2.0).ceil() * 2.0).max(8.0);
@@ -326,8 +335,11 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
                 recipe_id,
                 building,
                 rate,
+                exact,
+                max_clock_pct,
                 count,
-                clock_pct,
+                clocks: vec![clock_pct; count],
+                shards: 0,
                 slot_w,
                 machine_h: mh,
                 group_w,
@@ -337,13 +349,79 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         }
 
         if !pg_list.is_empty() {
-            let gap = 8.0_f32;
-            let total_w: f32 = pg_list.iter().map(|g| g.group_w).sum::<f32>()
-                + gap * (pg_list.len().saturating_sub(1) as f32);
-            if total_w > max_layer_width {
-                max_layer_width = total_w;
-            }
             planned_layers.push(pg_list);
+        }
+    }
+
+    // 0. Prioritized overclocking: Phase 1 = resource extraction (Miners), Phase 2 = production machines
+    if cfg.use_overclock {
+        let mut rem_shards = cfg.max_power_shards;
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        for (li, layer) in planned_layers.iter().enumerate() {
+            for (gi, _) in layer.iter().enumerate() {
+                order.push((li, gi));
+            }
+        }
+        order.sort_by(|&(l1, g1), &(l2, g2)| {
+            let a = &planned_layers[l1][g1];
+            let b = &planned_layers[l2][g2];
+            let a_miner = a.building == BuildingKind::MinerMk1;
+            let b_miner = b.building == BuildingKind::MinerMk1;
+            b_miner
+                .cmp(&a_miner)
+                .then_with(|| production_priority(b.building).cmp(&production_priority(a.building)))
+                .then_with(|| b.rate.total_cmp(&a.rate))
+        });
+
+        for (li, gi) in order {
+            let pg = &mut planned_layers[li][gi];
+            if let Some((new_count, new_clocks, spent)) =
+                allocate_overclock_for_group(pg.exact, pg.max_clock_pct, rem_shards)
+            {
+                pg.count = new_count;
+                pg.clocks = new_clocks;
+                pg.shards = spent;
+                pg.group_w = new_count as f32 * pg.slot_w;
+                if let Some(ref mut rem) = rem_shards {
+                    *rem = rem.saturating_sub(spent);
+                }
+            }
+        }
+    }
+
+    // Compute final layer widths and stage summaries after overclocking
+    let mut total_power_shards: u32 = 0;
+    for pg_list in &planned_layers {
+        let gap = 8.0_f32;
+        let total_w: f32 = pg_list.iter().map(|g| g.group_w).sum::<f32>()
+            + gap * (pg_list.len().saturating_sub(1) as f32);
+        if total_w > max_layer_width {
+            max_layer_width = total_w;
+        }
+        for pg in pg_list {
+            let power_mw: f32 = pg
+                .clocks
+                .iter()
+                .map(|&clk| power_at_clock(pg.building, clk))
+                .sum();
+            let power_100_mw = pg.count as f32 * pg.building.base_power_mw();
+            let avg_clock = pg.clocks.iter().sum::<f32>() / pg.clocks.len().max(1) as f32;
+            total_power_mw += power_mw;
+            total_power_100_mw += power_100_mw;
+            total_power_shards += pg.shards;
+
+            stages.push(StageNodeSummary {
+                recipe_id: pg.recipe_id,
+                item: pg.item,
+                building: pg.building,
+                required_rate: pg.rate,
+                machine_count: pg.count,
+                clock_pct: avg_clock,
+                machine_clocks: pg.clocks.clone(),
+                power_shards: pg.shards,
+                power_mw,
+                power_100_mw,
+            });
         }
     }
 
@@ -388,7 +466,7 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
                     y: machine_center_y,
                     rotation: Rotation::Deg0,
                     recipe: Some(pg.recipe_id),
-                    clock_pct: pg.clock_pct,
+                    clock_pct: pg.clocks[i],
                     node_purity: pg.purity,
                 });
                 machine_ids.push(id);
@@ -919,8 +997,71 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         raw_inputs,
         total_power_mw,
         total_power_100_mw,
+        total_power_shards,
         warnings,
     })
+}
+
+fn production_priority(kind: BuildingKind) -> u8 {
+    match kind {
+        BuildingKind::MinerMk1 => 5,
+        BuildingKind::Assembler => 4,
+        BuildingKind::Foundry => 3,
+        BuildingKind::Constructor => 2,
+        BuildingKind::Smelter => 1,
+        _ => 0,
+    }
+}
+
+fn pack_overclock(exact: f32, count: usize, max_clock_pct: f32) -> Option<(Vec<f32>, u32)> {
+    let max_extra = (max_clock_pct / 100.0) - 1.0;
+    if max_extra <= 0.001 {
+        return None;
+    }
+    let mut extra = (exact - count as f32).max(0.0);
+    let mut clocks = Vec::with_capacity(count);
+    for _ in 0..count {
+        let add = extra.min(max_extra);
+        clocks.push((1.0 + add) * 100.0);
+        extra -= add;
+    }
+    if extra > 0.01 {
+        return None;
+    }
+    let shards: u32 = clocks.iter().map(|&c| power_shards_for_clock(c)).sum();
+    Some((clocks, shards))
+}
+
+fn allocate_overclock_for_group(
+    exact: f32,
+    max_clock_pct: f32,
+    rem_shards: Option<u32>,
+) -> Option<(usize, Vec<f32>, u32)> {
+    let base_count = exact.ceil().max(1.0) as usize;
+    if base_count <= 1 || max_clock_pct <= 100.01 {
+        return None;
+    }
+    let min_count = (exact / (max_clock_pct / 100.0)).ceil().max(1.0) as usize;
+    if min_count >= base_count {
+        return None;
+    }
+    let budget = rem_shards.unwrap_or(u32::MAX);
+
+    for c in min_count..base_count {
+        let sym_clock = ((exact / c as f32) * 100.0).clamp(1.0, max_clock_pct);
+        let sym_shards = c as u32 * power_shards_for_clock(sym_clock);
+        if sym_clock <= max_clock_pct + 0.01 && sym_shards <= budget {
+            return Some((c, vec![sym_clock; c], sym_shards));
+        }
+
+        if let Some((packed_clocks, packed_shards)) = pack_overclock(exact, c, max_clock_pct) {
+            if packed_shards <= budget {
+                return Some((c, packed_clocks, packed_shards));
+            }
+        }
+    }
+
+    None
 }
 
 fn find_free_splitter_spot(bp: &Blueprint, target_x: f32, target_y: f32) -> (f32, f32) {
@@ -1009,9 +1150,7 @@ mod tests {
             node_purity: NodePurity::Normal,
             max_belt: BeltTier::Mk1,
             underclock_symmetric: true,
-            use_cast_screw: false,
-            include_miners: true,
-            include_containers: true,
+            ..Default::default()
         };
         let res = solve_and_generate(&cfg).expect("solve concrete");
         assert_eq!(res.raw_inputs.get(&ItemId::Limestone).copied(), Some(60.0));
@@ -1029,9 +1168,7 @@ mod tests {
             node_purity: NodePurity::Normal,
             max_belt: BeltTier::Mk1,
             underclock_symmetric: true,
-            use_cast_screw: false,
-            include_miners: true,
-            include_containers: true,
+            ..Default::default()
         };
         let res = solve_and_generate(&cfg).expect("solve RIP");
         assert_eq!(res.raw_inputs.get(&ItemId::IronOre).copied(), Some(60.0));
@@ -1064,9 +1201,7 @@ mod tests {
             node_purity: NodePurity::Normal,
             max_belt: BeltTier::Mk1,
             underclock_symmetric: true,
-            use_cast_screw: false,
-            include_miners: true,
-            include_containers: true,
+            ..Default::default()
         };
         let res = solve_and_generate(&cfg).expect("solve starter iron");
         assert_clean_layout(&res.blueprint, "Starter Iron");
@@ -1085,12 +1220,110 @@ mod tests {
                 node_purity: NodePurity::Normal,
                 max_belt: BeltTier::Mk2,
                 underclock_symmetric: true,
-                use_cast_screw: false,
-                include_miners: true,
-                include_containers: true,
+                ..Default::default()
             };
             let res = solve_and_generate(&cfg).expect(name);
             assert_clean_layout(&res.blueprint, name);
         }
+    }
+
+    #[test]
+    fn test_overclock_prioritizes_miners_over_machines() {
+        let cfg = OptimizerConfig {
+            name: "OC Miners First".to_string(),
+            targets: vec![(ItemId::Concrete, 40.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk2,
+            underclock_symmetric: true,
+            use_overclock: true,
+            max_power_shards: Some(2),
+            ..Default::default()
+        };
+        let res = solve_and_generate(&cfg).expect("solve OC limited shards");
+        let miner_stage = res
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::MinerMk1)
+            .expect("miner stage");
+        let cons_stage = res
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::Constructor)
+            .expect("constructor stage");
+
+        assert_eq!(miner_stage.machine_count, 1);
+        assert!((miner_stage.clock_pct - 200.0).abs() < 0.1);
+        assert_eq!(miner_stage.power_shards, 2);
+        assert_eq!(cons_stage.machine_count, 3);
+        assert_eq!(cons_stage.power_shards, 0);
+        assert_eq!(res.total_power_shards, 2);
+        assert_clean_layout(&res.blueprint, "OC Miners First");
+    }
+
+    #[test]
+    fn test_overclock_overflows_remaining_shards_to_production() {
+        let cfg = OptimizerConfig {
+            name: "OC All".to_string(),
+            targets: vec![(ItemId::Concrete, 40.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk2,
+            underclock_symmetric: true,
+            use_overclock: true,
+            max_power_shards: None,
+            ..Default::default()
+        };
+        let res = solve_and_generate(&cfg).expect("solve OC unlimited");
+        let miner_stage = res
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::MinerMk1)
+            .expect("miner stage");
+        let cons_stage = res
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::Constructor)
+            .expect("constructor stage");
+
+        assert_eq!(miner_stage.machine_count, 1);
+        assert_eq!(miner_stage.power_shards, 2);
+        assert_eq!(cons_stage.machine_count, 2);
+        assert_eq!(cons_stage.power_shards, 2);
+        assert!((cons_stage.clock_pct - 133.33).abs() < 0.2);
+        assert_eq!(res.total_power_shards, 4);
+        assert_clean_layout(&res.blueprint, "OC All");
+    }
+
+    #[test]
+    fn test_overclock_miner_respects_max_belt_cap() {
+        let cfg = OptimizerConfig {
+            name: "OC Belt Cap".to_string(),
+            targets: vec![(ItemId::Concrete, 40.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk1,
+            underclock_symmetric: true,
+            use_overclock: true,
+            max_power_shards: None,
+            ..Default::default()
+        };
+        let res = solve_and_generate(&cfg).expect("solve OC belt cap");
+        let miner_stage = res
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::MinerMk1)
+            .expect("miner stage");
+        let cons_stage = res
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::Constructor)
+            .expect("constructor stage");
+
+        assert_eq!(miner_stage.machine_count, 2);
+        assert_eq!(miner_stage.power_shards, 0);
+        assert_eq!(cons_stage.machine_count, 2);
+        assert_eq!(cons_stage.power_shards, 2);
+        assert_clean_layout(&res.blueprint, "OC Belt Cap");
     }
 }

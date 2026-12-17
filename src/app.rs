@@ -708,6 +708,8 @@ impl PlannerApp {
             self.opt_config.node_purity,
             self.opt_config.max_belt,
             self.opt_config.underclock_symmetric,
+            self.opt_config.use_overclock,
+            self.opt_config.max_power_shards,
         );
         for (label, cfg) in presets {
             if ui.button(label).clicked() {
@@ -806,6 +808,33 @@ impl PlannerApp {
             "Symmetric underclock (minimum MW)",
         );
         ui.checkbox(
+            &mut self.opt_config.use_overclock,
+            "Enable Overclocking (Miners first)",
+        );
+        if self.opt_config.use_overclock {
+            ui.indent("oc_indent", |ui| {
+                let mut limit_shards = self.opt_config.max_power_shards.is_some();
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut limit_shards, "Limit Power Shards").changed() {
+                        self.opt_config.max_power_shards = if limit_shards { Some(6) } else { None };
+                    }
+                    if let Some(ref mut max_s) = self.opt_config.max_power_shards {
+                        ui.add(
+                            egui::DragValue::new(max_s)
+                                .speed(0.2)
+                                .range(1..=100)
+                                .suffix(" shards"),
+                        );
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Priority: Miners first (capped by max belt), then production.")
+                        .size(11.0)
+                        .color(Color32::from_rgb(155, 168, 188)),
+                );
+            });
+        }
+        ui.checkbox(
             &mut self.opt_config.use_cast_screw,
             "Use alternate Cast Screw recipe",
         );
@@ -844,18 +873,44 @@ impl PlannerApp {
                 "Power: {:.1} MW (saves {:.1} MW vs 100%)",
                 res.total_power_mw, saved_mw
             ));
+            if res.total_power_shards > 0 {
+                ui.label(
+                    egui::RichText::new(format!("Power Shards: {}", res.total_power_shards))
+                        .color(Color32::from_rgb(125, 225, 255)),
+                );
+            }
             for (ore, rate) in &res.raw_inputs {
                 ui.label(format!("- {}: {:.1}/min", ore.label(), rate));
             }
             ui.add_space(4.0);
             for st in &res.stages {
+                let first_clk = st.machine_clocks.first().copied().unwrap_or(st.clock_pct);
+                let all_same = st
+                    .machine_clocks
+                    .iter()
+                    .all(|&c| (c - first_clk).abs() < 0.2);
+                let clk_str = if all_same {
+                    format!("{:.1}%", st.clock_pct)
+                } else {
+                    st.machine_clocks
+                        .iter()
+                        .map(|c| format!("{:.0}%", c))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                };
+                let shard_note = if st.power_shards > 0 {
+                    format!(" [{} sh]", st.power_shards)
+                } else {
+                    String::new()
+                };
                 ui.label(
                     egui::RichText::new(format!(
-                        "{}x {} ({}) @ {:.1}% -> {:.1} MW",
+                        "{}x {} ({}) @ {}{} -> {:.1} MW",
                         st.machine_count,
                         st.building.short_label(),
                         st.item.short_label(),
-                        st.clock_pct,
+                        clk_str,
+                        shard_note,
                         st.power_mw
                     ))
                     .size(11.5),
@@ -1590,12 +1645,17 @@ impl PlannerApp {
                 );
                 if let Some(rec_id) = b.recipe {
                     let rec = recipe_by_id(rec_id);
+                    let clk_color = if b.clock_pct > 100.01 {
+                        Color32::from_rgb(125, 225, 255)
+                    } else {
+                        Color32::from_rgb(235, 242, 250)
+                    };
                     painter.text(
                         center + Vec2::new(0.0, font_size * 0.55),
                         Align2::CENTER_CENTER,
                         format!("{} {:.0}%", rec.output.0.short_label(), b.clock_pct),
                         FontId::monospace((font_size - 1.5).max(9.5)),
-                        Color32::from_rgb(235, 242, 250),
+                        clk_color,
                     );
                 }
             }

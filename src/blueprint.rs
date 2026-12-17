@@ -1,6 +1,6 @@
 use crate::game_data::{
-    add_foundation_cost, power_at_clock, recipe_by_id, BeltTier, BuildingKind, ItemId, NodePurity,
-    PortKind, RecipeId, FOUNDATION_SIZE_M,
+    add_foundation_cost, power_at_clock, power_shards_for_clock, recipe_by_id, BeltTier,
+    BuildingKind, ItemId, NodePurity, PortKind, RecipeId, FOUNDATION_SIZE_M,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -281,6 +281,10 @@ impl Blueprint {
             *building_counts.entry(b.kind).or_insert(0) += 1;
             for &(mat, qty) in b.kind.build_cost() {
                 *bom.entry(mat.to_string()).or_insert(0) += qty;
+            }
+            let shards = power_shards_for_clock(b.clock_pct);
+            if shards > 0 {
+                *bom.entry("Power Shard".to_string()).or_insert(0) += shards;
             }
             let mw = b.effective_power_mw();
             if mw >= 0.0 {
