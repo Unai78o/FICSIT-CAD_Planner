@@ -1,6 +1,6 @@
 use crate::blueprint::{
     list_saved_blueprints, load_blueprint, save_blueprint, BeltSegment, Blueprint, PlacedBuilding,
-    Rotation,
+    Rotation, WorldPort,
 };
 use crate::game_data::{
     recipe_by_id, recipes_for_building, BeltTier, BuildingKind, ItemId, NodePurity, PortKind,
@@ -9,10 +9,15 @@ use crate::game_data::{
 use crate::optimizer::{
     preset_configs, solve_and_generate, OptimizationResult, OptimizerConfig,
 };
+use crate::router::{find_belt_crossings, route_belt, PortAnchor};
+use crate::updater::{
+    spawn_update_check, UpdateCheckResult, UpdateInfo, CURRENT_VERSION,
+};
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Rounding, Sense, Stroke, Vec2,
 };
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolMode {
@@ -42,28 +47,35 @@ pub struct PlannerApp {
     build_kind: BuildingKind,
     build_rotation: Rotation,
     belt_tier: BeltTier,
-    belt_draft_points: Vec<[f32; 2]>,
+    belt_draft_anchors: Vec<PortAnchor>,
     belt_draft_from_building: Option<u64>,
 
     selection: Option<Selection>,
     dragging_building_id: Option<u64>,
     drag_offset: Vec2,
 
-    // Cámara: posición del mundo en el centro del lienzo y escala (píxeles por metro)
+    // Camera: world center in meters and scale (pixels per meter)
     cam_center: Vec2,
     px_per_m: f32,
     needs_center_on_first_frame: bool,
 
-    // Estado del Auto-Optimizador
+    // Auto-Optimizer state
     opt_config: OptimizerConfig,
     opt_new_item: ItemId,
     opt_new_rate: f32,
     last_opt_result: Option<OptimizationResult>,
 
-    // Estado de guardado/carga y mensajes
+    // Save/load & status bar
     status_msg: Option<(String, bool)>,
     saved_files: Vec<PathBuf>,
     show_load_modal: bool,
+
+    // Update checker & popup
+    update_rx: Option<Receiver<UpdateCheckResult>>,
+    update_checking: bool,
+    manual_update_check: bool,
+    available_update: Option<UpdateInfo>,
+    show_update_popup: bool,
 }
 
 impl PlannerApp {
@@ -76,6 +88,8 @@ impl PlannerApp {
             .map(|r| r.blueprint.clone())
             .unwrap_or_else(Blueprint::new_starter);
 
+        let update_rx = Some(spawn_update_check(cc.egui_ctx.clone()));
+
         Self {
             blueprint,
             tool: ToolMode::Select,
@@ -84,7 +98,7 @@ impl PlannerApp {
             build_kind: BuildingKind::Constructor,
             build_rotation: Rotation::Deg0,
             belt_tier: BeltTier::Mk1,
-            belt_draft_points: Vec::new(),
+            belt_draft_anchors: Vec::new(),
             belt_draft_from_building: None,
             selection: None,
             dragging_building_id: None,
@@ -97,11 +111,16 @@ impl PlannerApp {
             opt_new_rate: 20.0,
             last_opt_result: initial_opt,
             status_msg: Some((
-                "Prototipo listo: plano inicial de Caliza → Hormigón cargado.".to_string(),
+                "Ready: starter Limestone -> Concrete blueprint loaded.".to_string(),
                 false,
             )),
             saved_files: list_saved_blueprints(),
             show_load_modal: false,
+            update_rx,
+            update_checking: true,
+            manual_update_check: false,
+            available_update: None,
+            show_update_popup: false,
         }
     }
 
@@ -141,22 +160,106 @@ impl PlannerApp {
         }
     }
 
-    fn snap_to_nearby_port(&self, wx: f32, wy: f32) -> ([f32; 2], Option<u64>) {
-        let threshold_m = 1.6;
-        let mut best: Option<(f32, [f32; 2], u64)> = None;
+    fn find_port_near(&self, wx: f32, wy: f32) -> Option<(u64, WorldPort)> {
+        let threshold_m = (11.0 / self.px_per_m).clamp(0.75, 2.2);
+        let mut best: Option<(f32, u64, WorldPort)> = None;
         for b in &self.blueprint.buildings {
             for p in b.world_ports() {
                 let d = ((p.x - wx).powi(2) + (p.y - wy).powi(2)).sqrt();
                 if d <= threshold_m && best.as_ref().map_or(true, |(bd, _, _)| d < *bd) {
-                    best = Some((d, [p.x, p.y], b.id));
+                    best = Some((d, b.id, p));
                 }
             }
         }
-        if let Some((_, pt, bid)) = best {
-            (pt, Some(bid))
+        best.map(|(_, bid, port)| (bid, port))
+    }
+
+    fn snap_to_nearby_anchor(&self, wx: f32, wy: f32) -> (PortAnchor, Option<u64>) {
+        if let Some((bid, port)) = self.find_port_near(wx, wy) {
+            (
+                PortAnchor::directed([port.x, port.y], [port.dir_x, port.dir_y]),
+                Some(bid),
+            )
         } else {
-            ([self.snap_val(wx), self.snap_val(wy)], None)
+            (
+                PortAnchor::free([self.snap_val(wx), self.snap_val(wy)]),
+                None,
+            )
         }
+    }
+
+    fn build_belt_polyline(&self, anchors: &[PortAnchor]) -> Vec<[f32; 2]> {
+        if anchors.len() < 2 {
+            return anchors.iter().map(|a| a.pos).collect();
+        }
+        let mut combined: Vec<[f32; 2]> = Vec::new();
+        for win in anchors.windows(2) {
+            let seg = route_belt(
+                win[0],
+                win[1],
+                &self.blueprint.buildings,
+                &self.blueprint.belts,
+            );
+            for pt in seg {
+                if let Some(&last) = combined.last() {
+                    if (last[0] - pt[0]).abs() < 0.05 && (last[1] - pt[1]).abs() < 0.05 {
+                        continue;
+                    }
+                }
+                combined.push(pt);
+            }
+        }
+        combined
+    }
+
+    fn clear_belt_draft(&mut self) {
+        self.belt_draft_anchors.clear();
+        self.belt_draft_from_building = None;
+    }
+
+    fn trigger_manual_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.manual_update_check = true;
+        self.update_rx = Some(spawn_update_check(ctx.clone()));
+        self.status_msg = Some(("Checking GitHub for updates...".to_string(), false));
+    }
+
+    fn poll_update_result(&mut self) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        let Ok(result) = rx.try_recv() else {
+            return;
+        };
+        self.update_checking = false;
+        self.update_rx = None;
+        match result {
+            UpdateCheckResult::UpdateAvailable(info) => {
+                self.status_msg = Some((
+                    format!("New version v{} available!", info.version),
+                    false,
+                ));
+                self.available_update = Some(info);
+                self.show_update_popup = true;
+            }
+            UpdateCheckResult::UpToDate => {
+                if self.manual_update_check {
+                    self.status_msg = Some((
+                        format!("You are on the latest version (v{}).", CURRENT_VERSION),
+                        false,
+                    ));
+                }
+            }
+            UpdateCheckResult::Failed(err) => {
+                if self.manual_update_check {
+                    self.status_msg = Some((format!("Update check failed: {err}"), true));
+                }
+            }
+        }
+        self.manual_update_check = false;
     }
 
     fn run_optimizer(&mut self, cfg: OptimizerConfig) {
@@ -165,20 +268,20 @@ impl PlannerApp {
             Ok(res) => {
                 self.blueprint = res.blueprint.clone();
                 self.selection = None;
-                self.belt_draft_points.clear();
+                self.clear_belt_draft();
                 self.needs_center_on_first_frame = true;
                 let warn_count = res.warnings.len();
                 self.status_msg = Some((
                     if warn_count == 0 {
                         format!(
-                            "Fábrica '{}' generada ({:.1} MW, {} edificios).",
+                            "Factory '{}' generated ({:.1} MW, {} buildings).",
                             self.blueprint.name,
                             res.total_power_mw,
                             self.blueprint.buildings.len()
                         )
                     } else {
                         format!(
-                            "Fábrica '{}' generada con {} aviso(s).",
+                            "Factory '{}' generated with {} warning(s).",
                             self.blueprint.name, warn_count
                         )
                     },
@@ -195,9 +298,10 @@ impl PlannerApp {
 
 impl eframe::App for PlannerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_update_result();
         self.handle_shortcuts(ctx);
 
-        // Barra superior
+        // Top toolbar
         egui::TopBottomPanel::top("top_bar")
             .exact_height(46.0)
             .show(ctx, |ui| {
@@ -209,53 +313,51 @@ impl eframe::App for PlannerApp {
                     );
                     ui.separator();
 
-                    ui.label("Plano:");
+                    ui.label("Blueprint:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.blueprint.name)
                             .desired_width(175.0),
                     );
 
-                    if ui.button("Guardar").clicked() {
+                    if ui.button("Save").clicked() {
                         match save_blueprint(&self.blueprint) {
                             Ok(path) => {
                                 self.saved_files = list_saved_blueprints();
-                                self.status_msg = Some((
-                                    format!("Guardado en {}", path.display()),
-                                    false,
-                                ));
+                                self.status_msg =
+                                    Some((format!("Saved to {}", path.display()), false));
                             }
                             Err(e) => self.status_msg = Some((e, true)),
                         }
                     }
 
-                    if ui.button("Cargar").clicked() {
+                    if ui.button("Load").clicked() {
                         self.saved_files = list_saved_blueprints();
                         self.show_load_modal = !self.show_load_modal;
                     }
 
-                    if ui.button("Nuevo").clicked() {
+                    if ui.button("New").clicked() {
                         self.blueprint = Blueprint::new_starter();
                         self.selection = None;
-                        self.belt_draft_points.clear();
+                        self.clear_belt_draft();
                         self.needs_center_on_first_frame = true;
-                        self.status_msg = Some(("Plataforma inicial 3×5 creada.".to_string(), false));
+                        self.status_msg = Some(("Starter 3x5 platform created.".to_string(), false));
                     }
 
                     ui.separator();
 
-                    // Herramientas
+                    // Tools
                     let tools = [
-                        (ToolMode::Select, "Seleccionar [V]"),
-                        (ToolMode::Foundation, "Cimientos 8×8 [F]"),
-                        (ToolMode::Build, "Construir [B]"),
-                        (ToolMode::Belt, "Cinta [C]"),
+                        (ToolMode::Select, "Select [V]"),
+                        (ToolMode::Foundation, "Foundations 8x8 [F]"),
+                        (ToolMode::Build, "Build [B]"),
+                        (ToolMode::Belt, "Belt [C]"),
                     ];
                     for (mode, label) in tools {
                         let selected = self.tool == mode;
                         if ui.selectable_label(selected, label).clicked() {
                             self.tool = mode;
                             if mode != ToolMode::Belt {
-                                self.belt_draft_points.clear();
+                                self.clear_belt_draft();
                             }
                         }
                     }
@@ -271,26 +373,26 @@ impl eframe::App for PlannerApp {
                         }
                     }
 
-                    if ui.button("Centrar").clicked() {
+                    if ui.button("Center").clicked() {
                         self.needs_center_on_first_frame = true;
                     }
                 });
             });
 
-        // Modal ligero para cargar planos JSON guardados
+        // Load JSON blueprint modal
         if self.show_load_modal {
-            egui::Window::new("Cargar plano guardado (.json)")
+            egui::Window::new("Load Saved Blueprint (.json)")
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
                     if self.saved_files.is_empty() {
-                        ui.label("Todavía no hay planos guardados en la carpeta blueprints/.");
+                        ui.label("No saved blueprints found in blueprints/ yet.");
                     } else {
                         for path in self.saved_files.clone() {
                             let label = path
                                 .file_name()
                                 .and_then(|s| s.to_str())
-                                .unwrap_or("plano.json");
+                                .unwrap_or("blueprint.json");
                             if ui.button(label).clicked() {
                                 match load_blueprint(&path) {
                                     Ok(bp) => {
@@ -299,7 +401,7 @@ impl eframe::App for PlannerApp {
                                         self.needs_center_on_first_frame = true;
                                         self.show_load_modal = false;
                                         self.status_msg =
-                                            Some((format!("Plano '{label}' cargado."), false));
+                                            Some((format!("Blueprint '{label}' loaded."), false));
                                     }
                                     Err(e) => self.status_msg = Some((e, true)),
                                 }
@@ -307,26 +409,98 @@ impl eframe::App for PlannerApp {
                         }
                     }
                     ui.separator();
-                    if ui.button("Cerrar").clicked() {
+                    if ui.button("Close").clicked() {
                         self.show_load_modal = false;
                     }
                 });
         }
 
-        // Panel izquierdo: Paleta de Construcción / Auto-Optimizador
+        // Update Available popup
+        if self.show_update_popup {
+            if let Some(info) = self.available_update.clone() {
+                egui::Window::new("Update Available")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(420.0)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "A new version of FICSIT CAD is available: v{}",
+                                info.version
+                            ))
+                            .strong()
+                            .size(15.0)
+                            .color(Color32::from_rgb(250, 149, 73)),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Current version: v{}  |  Release: {}",
+                                CURRENT_VERSION, info.title
+                            ))
+                            .size(12.0)
+                            .color(Color32::from_rgb(165, 178, 198)),
+                        );
+
+                        if !info.notes.trim().is_empty() {
+                            ui.separator();
+                            ui.label(egui::RichText::new("Release Notes:").strong());
+                            egui::ScrollArea::vertical()
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&info.notes)
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(218, 226, 238)),
+                                    );
+                                });
+                        }
+
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if let Some(dl_url) = &info.download_url {
+                                let dl_btn = egui::Button::new(
+                                    egui::RichText::new("Download Portable ZIP")
+                                        .strong()
+                                        .color(Color32::from_rgb(20, 20, 20)),
+                                )
+                                .fill(Color32::from_rgb(250, 149, 73));
+                                if ui.add(dl_btn).clicked() {
+                                    ctx.open_url(egui::OpenUrl::new_tab(dl_url));
+                                }
+                            }
+
+                            if ui.button("Open Release Page").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(&info.release_url));
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Later").clicked() {
+                                        self.show_update_popup = false;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+        }
+
+        // Left panel: Build palette / Auto-Optimizer
         egui::SidePanel::left("left_panel")
             .default_width(310.0)
             .min_width(275.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .selectable_label(self.left_tab == LeftTab::Optimizer, "Auto-Optimizador")
+                        .selectable_label(self.left_tab == LeftTab::Optimizer, "Auto-Optimizer")
                         .clicked()
                     {
                         self.left_tab = LeftTab::Optimizer;
                     }
                     if ui
-                        .selectable_label(self.left_tab == LeftTab::Build, "Construir")
+                        .selectable_label(self.left_tab == LeftTab::Build, "Build")
                         .clicked()
                     {
                         self.left_tab = LeftTab::Build;
@@ -334,15 +508,13 @@ impl eframe::App for PlannerApp {
                 });
                 ui.separator();
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    match self.left_tab {
-                        LeftTab::Build => self.ui_build_tab(ui),
-                        LeftTab::Optimizer => self.ui_optimizer_tab(ui),
-                    }
+                egui::ScrollArea::vertical().show(ui, |ui| match self.left_tab {
+                    LeftTab::Build => self.ui_build_tab(ui),
+                    LeftTab::Optimizer => self.ui_optimizer_tab(ui),
                 });
             });
 
-        // Panel derecho: Inspector + Estadísticas + BOM
+        // Right panel: Inspector + Factory Summary + BOM
         egui::SidePanel::right("right_panel")
             .default_width(290.0)
             .min_width(250.0)
@@ -352,10 +524,10 @@ impl eframe::App for PlannerApp {
                 });
             });
 
-        // Barra inferior de estado y coordenadas
+        // Bottom bar status & coordinates
         let mut cursor_world_info = String::from("Cursor: —");
 
-        // Lienzo Central
+        // Central Canvas
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::from_rgb(18, 22, 29)))
             .show(ctx, |ui| {
@@ -372,7 +544,7 @@ impl eframe::App for PlannerApp {
                     let w = self.screen_to_world(rect, hover);
                     let (fx, fy) = Blueprint::world_to_foundation(w.x, w.y);
                     cursor_world_info = format!(
-                        "X: {:.1}m  Y: {:.1}m  |  Cimiento: (F{}, F{})  |  Zoom: {:.0} px/m",
+                        "X: {:.1}m  Y: {:.1}m  |  Foundation: (F{}, F{})  |  Zoom: {:.0} px/m",
                         w.x, w.y, fx, fy, self.px_per_m
                     );
                 }
@@ -400,6 +572,30 @@ impl eframe::App for PlannerApp {
                         };
                         ui.label(egui::RichText::new(msg).size(12.0).color(color));
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(info) = &self.available_update {
+                            let upd_btn = egui::Button::new(
+                                egui::RichText::new(format!("Update v{}", info.version))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(20, 20, 20)),
+                            )
+                            .fill(Color32::from_rgb(250, 149, 73));
+                            if ui.add(upd_btn).clicked() {
+                                self.show_update_popup = true;
+                            }
+                        } else {
+                            let lbl = if self.update_checking {
+                                "Checking...".to_string()
+                            } else {
+                                format!("v{} · Check Updates", CURRENT_VERSION)
+                            };
+                            if ui.small_button(lbl).clicked() {
+                                self.trigger_manual_update_check(ctx);
+                            }
+                        }
+                    });
                 });
             });
     }
@@ -413,13 +609,13 @@ impl PlannerApp {
         ctx.input(|i| {
             if i.key_pressed(Key::V) {
                 self.tool = ToolMode::Select;
-                self.belt_draft_points.clear();
+                self.clear_belt_draft();
             } else if i.key_pressed(Key::F) {
                 self.tool = ToolMode::Foundation;
-                self.belt_draft_points.clear();
+                self.clear_belt_draft();
             } else if i.key_pressed(Key::B) {
                 self.tool = ToolMode::Build;
-                self.belt_draft_points.clear();
+                self.clear_belt_draft();
             } else if i.key_pressed(Key::C) {
                 self.tool = ToolMode::Belt;
             } else if i.key_pressed(Key::R) {
@@ -439,17 +635,18 @@ impl PlannerApp {
                     self.selection = None;
                 }
             } else if i.key_pressed(Key::Escape) {
-                self.belt_draft_points.clear();
-                self.belt_draft_from_building = None;
+                self.clear_belt_draft();
                 self.selection = None;
+                self.dragging_building_id = None;
+                self.tool = ToolMode::Select;
             }
         });
     }
 
     fn ui_build_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Construcciones").strong());
+        ui.label(egui::RichText::new("Buildings").strong());
         ui.label(
-            egui::RichText::new("1 Cimiento = 8×8 m · Pulsa [R] para rotar")
+            egui::RichText::new("1 Foundation = 8×8 m · Press [R] to rotate")
                 .size(11.5)
                 .color(Color32::from_rgb(155, 168, 188)),
         );
@@ -470,20 +667,20 @@ impl PlannerApp {
             if ui.selectable_label(selected, text).clicked() {
                 self.build_kind = kind;
                 self.tool = ToolMode::Build;
-                self.belt_draft_points.clear();
+                self.clear_belt_draft();
             }
         }
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(format!("Rotación: {}", self.build_rotation.label()));
-            if ui.button("Rotar 90° [R]").clicked() {
+            ui.label(format!("Rotation: {}", self.build_rotation.label()));
+            if ui.button("Rotate 90° [R]").clicked() {
                 self.build_rotation = self.build_rotation.rotate_cw();
             }
         });
 
         ui.separator();
-        ui.label(egui::RichText::new("Cintas Transportadoras").strong());
+        ui.label(egui::RichText::new("Conveyor Belts").strong());
         for tier in BeltTier::ALL {
             let selected = self.tool == ToolMode::Belt && self.belt_tier == tier;
             if ui.selectable_label(selected, tier.label()).clicked() {
@@ -493,19 +690,19 @@ impl PlannerApp {
         }
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new("Modo Cinta: clic izq. añade punto (se imanta a puertos); clic der. termina la cinta.")
+            egui::RichText::new("Belt Mode: left-click adds waypoint (snaps to ports); right-click finishes belt.")
                 .size(11.5)
                 .color(Color32::from_rgb(155, 168, 188)),
         );
         ui.label(
-            egui::RichText::new("Modo Cimientos: clic izq. coloca bloque 8×8m; clic der. borra bloque.")
+            egui::RichText::new("Foundation Mode: left-click paints 8×8m tile; right-click erases.")
                 .size(11.5)
                 .color(Color32::from_rgb(155, 168, 188)),
         );
     }
 
     fn ui_optimizer_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Presets Rápidos").strong());
+        ui.label(egui::RichText::new("Quick Presets").strong());
         let presets = preset_configs(
             &self.opt_config.allowed_buildings,
             self.opt_config.node_purity,
@@ -519,7 +716,7 @@ impl PlannerApp {
         }
 
         ui.separator();
-        ui.label(egui::RichText::new("1. Salidas deseadas (/min)").strong());
+        ui.label(egui::RichText::new("1. Target Outputs (/min)").strong());
 
         let targets_len = self.opt_config.targets.len();
         let mut remove_idx: Option<usize> = None;
@@ -532,7 +729,7 @@ impl PlannerApp {
                         .range(1.0..=1200.0)
                         .suffix("/m"),
                 );
-                if targets_len > 1 && trash_icon_button(ui, "Eliminar salida").clicked() {
+                if targets_len > 1 && trash_icon_button(ui, "Remove output").clicked() {
                     remove_idx = Some(idx);
                 }
             });
@@ -573,7 +770,7 @@ impl PlannerApp {
         });
 
         ui.separator();
-        ui.label(egui::RichText::new("2. Construcciones permitidas").strong());
+        ui.label(egui::RichText::new("2. Allowed Buildings").strong());
         for kind in BuildingKind::OPTIMIZER_MACHINES {
             let mut enabled = self.opt_config.allowed_buildings.contains(&kind);
             if ui.checkbox(&mut enabled, kind.label()).changed() {
@@ -586,10 +783,10 @@ impl PlannerApp {
         }
 
         ui.separator();
-        ui.label(egui::RichText::new("3. Recursos y Eficiencia").strong());
+        ui.label(egui::RichText::new("3. Resources & Efficiency").strong());
 
         egui::ComboBox::from_id_salt("opt_purity_combo")
-            .selected_text(format!("Nodo: {}", self.opt_config.node_purity.label()))
+            .selected_text(format!("Node: {}", self.opt_config.node_purity.label()))
             .show_ui(ui, |ui| {
                 for p in NodePurity::ALL {
                     ui.selectable_value(&mut self.opt_config.node_purity, p, p.label());
@@ -597,7 +794,7 @@ impl PlannerApp {
             });
 
         egui::ComboBox::from_id_salt("opt_belt_combo")
-            .selected_text(format!("Cinta máx: {}", self.opt_config.max_belt.short_label()))
+            .selected_text(format!("Max Belt: {}", self.opt_config.max_belt.short_label()))
             .show_ui(ui, |ui| {
                 for b in BeltTier::ALL {
                     ui.selectable_value(&mut self.opt_config.max_belt, b, b.label());
@@ -606,21 +803,21 @@ impl PlannerApp {
 
         ui.checkbox(
             &mut self.opt_config.underclock_symmetric,
-            "Underclock simétrico (mínimo MW)",
+            "Symmetric underclock (minimum MW)",
         );
         ui.checkbox(
             &mut self.opt_config.use_cast_screw,
-            "Usar receta alt. Tornillo Fundido",
+            "Use alternate Cast Screw recipe",
         );
-        ui.checkbox(&mut self.opt_config.include_miners, "Incluir Miner Mk.1");
+        ui.checkbox(&mut self.opt_config.include_miners, "Include Miner Mk.1");
         ui.checkbox(
             &mut self.opt_config.include_containers,
-            "Incluir Contenedores finales",
+            "Include output Storage Containers",
         );
 
         ui.add_space(6.0);
         let gen_btn = egui::Button::new(
-            egui::RichText::new("Generar Fábrica Óptima")
+            egui::RichText::new("Generate Optimal Factory")
                 .strong()
                 .color(Color32::from_rgb(20, 20, 20)),
         )
@@ -635,26 +832,26 @@ impl PlannerApp {
                 .map(|(it, r)| format!("{:.0} {}", r, it.short_label()))
                 .collect::<Vec<_>>()
                 .join(" + ");
-            cfg.name = format!("Óptima: {title}");
+            cfg.name = format!("Optimal: {title}");
             self.run_optimizer(cfg);
         }
 
         if let Some(res) = &self.last_opt_result {
             ui.separator();
-            ui.label(egui::RichText::new("Plan Calculado").strong());
+            ui.label(egui::RichText::new("Calculated Plan").strong());
             let saved_mw = (res.total_power_100_mw - res.total_power_mw).max(0.0);
             ui.label(format!(
-                "Consumo: {:.1} MW (ahorro {:.1} MW vs 100%)",
+                "Power: {:.1} MW (saves {:.1} MW vs 100%)",
                 res.total_power_mw, saved_mw
             ));
             for (ore, rate) in &res.raw_inputs {
-                ui.label(format!("• {}: {:.1}/min", ore.label(), rate));
+                ui.label(format!("- {}: {:.1}/min", ore.label(), rate));
             }
             ui.add_space(4.0);
             for st in &res.stages {
                 ui.label(
                     egui::RichText::new(format!(
-                        "{}× {} ({}) @ {:.1}% → {:.1} MW",
+                        "{}x {} ({}) @ {:.1}% -> {:.1} MW",
                         st.machine_count,
                         st.building.short_label(),
                         st.item.short_label(),
@@ -666,7 +863,7 @@ impl PlannerApp {
             }
             for w in &res.warnings {
                 ui.label(
-                    egui::RichText::new(format!("[Aviso] {w}"))
+                    egui::RichText::new(format!("[Warning] {w}"))
                         .size(11.5)
                         .color(Color32::from_rgb(245, 185, 80)),
                 );
@@ -686,16 +883,16 @@ impl PlannerApp {
                     ui.label(egui::RichText::new(kind.label()).strong().size(15.0));
                     let (w, h) = kind.size_m();
                     ui.label(format!(
-                        "Posición: ({:.1}m, {:.1}m) · Tamaño: {w:.0}×{h:.0} m",
+                        "Position: ({:.1}m, {:.1}m) · Size: {w:.0}×{h:.0} m",
                         self.blueprint.buildings[idx].x, self.blueprint.buildings[idx].y
                     ));
 
                     ui.horizontal(|ui| {
                         ui.label(format!(
-                            "Rotación: {}",
+                            "Rotation: {}",
                             self.blueprint.buildings[idx].rotation.label()
                         ));
-                        if ui.button("Rotar 90°").clicked() {
+                        if ui.button("Rotate 90°").clicked() {
                             self.blueprint.buildings[idx].rotation =
                                 self.blueprint.buildings[idx].rotation.rotate_cw();
                         }
@@ -720,7 +917,7 @@ impl PlannerApp {
                         let current_label = self.blueprint.buildings[idx]
                             .recipe
                             .map(|r| recipe_by_id(r).label)
-                            .unwrap_or("Sin receta");
+                            .unwrap_or("No recipe");
                         egui::ComboBox::from_id_salt("insp_recipe")
                             .width(240.0)
                             .selected_text(current_label)
@@ -741,13 +938,13 @@ impl PlannerApp {
                                 &mut self.blueprint.buildings[idx].clock_pct,
                                 1.0..=250.0,
                             )
-                            .text("% Reloj"),
+                            .text("% Clock"),
                         );
                         let mw = self.blueprint.buildings[idx].effective_power_mw();
                         if mw >= 0.0 {
-                            ui.label(format!("Consumo: {:.2} MW", mw));
+                            ui.label(format!("Power draw: {:.2} MW", mw));
                         } else {
-                            ui.label(format!("Generación: {:.1} MW", -mw));
+                            ui.label(format!("Power gen: {:.1} MW", -mw));
                         }
                     }
 
@@ -756,17 +953,17 @@ impl PlannerApp {
                         let scale = (self.blueprint.buildings[idx].clock_pct / 100.0)
                             * self.blueprint.buildings[idx].purity_multiplier();
                         for &(it, ir) in rec.inputs {
-                            ui.label(format!("← {:.2}/m {}", ir * scale, it.label()));
+                            ui.label(format!("<- {:.2}/m {}", ir * scale, it.label()));
                         }
                         ui.label(format!(
-                            "→ {:.2}/m {}",
+                            "-> {:.2}/m {}",
                             rec.output.1 * scale,
                             rec.output.0.label()
                         ));
                     }
 
                     ui.add_space(6.0);
-                    if trash_text_button(ui, "Eliminar edificio [Supr]").clicked() {
+                    if trash_text_button(ui, "Delete building [Del]").clicked() {
                         delete_me = true;
                     }
                 }
@@ -778,7 +975,7 @@ impl PlannerApp {
             Some(Selection::Belt(id)) => {
                 let mut delete_me = false;
                 if let Some(belt) = self.blueprint.belts.iter_mut().find(|b| b.id == id) {
-                    ui.label(egui::RichText::new("Cinta Transportadora").strong().size(15.0));
+                    ui.label(egui::RichText::new("Conveyor Belt").strong().size(15.0));
                     egui::ComboBox::from_id_salt("insp_belt_tier")
                         .selected_text(belt.tier.label())
                         .show_ui(ui, |ui| {
@@ -787,10 +984,10 @@ impl PlannerApp {
                             }
                         });
                     if let Some(rate) = belt.rate_per_min {
-                        let item_name = belt.item.map(|i| i.label()).unwrap_or("Ítem");
-                        ui.label(format!("Flujo: {:.1}/min de {}", rate, item_name));
+                        let item_name = belt.item.map(|i| i.label()).unwrap_or("Item");
+                        ui.label(format!("Throughput: {:.1}/min of {}", rate, item_name));
                     }
-                    if trash_text_button(ui, "Eliminar cinta [Supr]").clicked() {
+                    if trash_text_button(ui, "Delete belt [Del]").clicked() {
                         delete_me = true;
                     }
                 }
@@ -801,32 +998,32 @@ impl PlannerApp {
             }
             None => {
                 ui.label(
-                    egui::RichText::new("Haz clic en un edificio o cinta del plano para editarlo.")
+                    egui::RichText::new("Click a building or belt on the canvas to inspect it.")
                         .color(Color32::from_rgb(155, 168, 188)),
                 );
             }
         }
 
         ui.separator();
-        ui.label(egui::RichText::new("Resumen de Fábrica").strong());
+        ui.label(egui::RichText::new("Factory Summary").strong());
         let stats = self.blueprint.compute_stats();
         ui.label(format!(
-            "Cimientos: {} ({} m²)",
+            "Foundations: {} ({} m2)",
             stats.foundation_count,
             stats.foundation_count * 64
         ));
         ui.label(format!(
-            "Edificios: {}  |  Cintas: {}",
+            "Buildings: {}  |  Belts: {}",
             stats.building_count, stats.belt_count
         ));
         ui.label(format!(
-            "Energía: {:.1} MW usados / {:.1} MW gen.",
+            "Power: {:.1} MW used / {:.1} MW gen.",
             stats.consumed_mw, stats.generated_mw
         ));
 
         if !stats.item_balance.is_empty() {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("Balance Neto (/min):").strong());
+            ui.label(egui::RichText::new("Net Balance (/min):").strong());
             for (item, net) in &stats.item_balance {
                 if net.abs() < 0.05 {
                     continue;
@@ -845,9 +1042,9 @@ impl PlannerApp {
         }
 
         ui.separator();
-        ui.label(egui::RichText::new("Materiales Totales (BOM)").strong());
+        ui.label(egui::RichText::new("Total Bill of Materials (BOM)").strong());
         if stats.bom.is_empty() {
-            ui.label("Plano vacío.");
+            ui.label("Empty blueprint.");
         } else {
             for (mat, qty) in &stats.bom {
                 ui.horizontal(|ui| {
@@ -867,7 +1064,7 @@ impl PlannerApp {
         rect: Rect,
         response: &egui::Response,
     ) {
-        // Zoom hacia el cursor
+        // Zoom toward cursor
         if response.hovered() {
             let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.1 {
@@ -881,7 +1078,7 @@ impl PlannerApp {
             }
         }
 
-        // Paneo con botón central o botón derecho (en Seleccionar / Construir)
+        // Pan with middle mouse or right-drag (in Select / Build)
         let pan_with_right = matches!(self.tool, ToolMode::Select | ToolMode::Build)
             && response.dragged_by(PointerButton::Secondary);
         if response.dragged_by(PointerButton::Middle) || pan_with_right {
@@ -889,7 +1086,7 @@ impl PlannerApp {
             self.cam_center -= delta / self.px_per_m;
         }
 
-        // Clic derecho en Construir: rotar
+        // Right-click in Build mode rotates 90 deg
         if self.tool == ToolMode::Build && response.secondary_clicked() {
             self.build_rotation = self.build_rotation.rotate_cw();
         }
@@ -902,7 +1099,8 @@ impl PlannerApp {
             ToolMode::Foundation => {
                 if let Some(w) = pointer_world {
                     let cell = Blueprint::world_to_foundation(w.x, w.y);
-                    if ui.input(|i| i.pointer.button_down(PointerButton::Primary)) && response.hovered()
+                    if ui.input(|i| i.pointer.button_down(PointerButton::Primary))
+                        && response.hovered()
                     {
                         self.blueprint.foundations.insert(cell);
                     } else if ui.input(|i| i.pointer.button_down(PointerButton::Secondary))
@@ -940,7 +1138,7 @@ impl PlannerApp {
                             self.selection = Some(Selection::Building(id));
                         } else {
                             self.status_msg = Some((
-                                "No se puede colocar: solapa con otro edificio.".to_string(),
+                                "Cannot place here: overlaps another building.".to_string(),
                                 true,
                             ));
                         }
@@ -951,48 +1149,46 @@ impl PlannerApp {
             ToolMode::Belt => {
                 if response.clicked_by(PointerButton::Primary) {
                     if let Some(w) = pointer_world {
-                        let (pt, bid) = self.snap_to_nearby_port(w.x, w.y);
-                        if self.belt_draft_points.is_empty() {
+                        let (anchor, bid) = self.snap_to_nearby_anchor(w.x, w.y);
+                        if self.belt_draft_anchors.is_empty() {
                             self.belt_draft_from_building = bid;
-                            self.belt_draft_points.push(pt);
+                            self.belt_draft_anchors.push(anchor);
                         } else {
-                            let prev = *self.belt_draft_points.last().unwrap();
-                            // Trazado ortogonal automático si difiere en ambos ejes
-                            if (prev[0] - pt[0]).abs() > 0.2 && (prev[1] - pt[1]).abs() > 0.2 {
-                                self.belt_draft_points.push([pt[0], prev[1]]);
-                            }
-                            self.belt_draft_points.push(pt);
-                            if bid.is_some() && self.belt_draft_points.len() >= 2 {
+                            self.belt_draft_anchors.push(anchor);
+                            if bid.is_some() && self.belt_draft_anchors.len() >= 2 {
+                                let points = self.build_belt_polyline(&self.belt_draft_anchors);
                                 let id = self.blueprint.alloc_id();
                                 self.blueprint.belts.push(BeltSegment {
                                     id,
                                     tier: self.belt_tier,
-                                    points: std::mem::take(&mut self.belt_draft_points),
+                                    points,
                                     from_building: self.belt_draft_from_building.take(),
                                     to_building: bid,
                                     rate_per_min: None,
                                     item: None,
                                 });
+                                self.clear_belt_draft();
                                 self.selection = Some(Selection::Belt(id));
                             }
                         }
                     }
                 } else if response.secondary_clicked() {
-                    if self.belt_draft_points.len() >= 2 {
+                    if self.belt_draft_anchors.len() >= 2 {
+                        let points = self.build_belt_polyline(&self.belt_draft_anchors);
                         let id = self.blueprint.alloc_id();
                         self.blueprint.belts.push(BeltSegment {
                             id,
                             tier: self.belt_tier,
-                            points: std::mem::take(&mut self.belt_draft_points),
+                            points,
                             from_building: self.belt_draft_from_building.take(),
                             to_building: None,
                             rate_per_min: None,
                             item: None,
                         });
+                        self.clear_belt_draft();
                         self.selection = Some(Selection::Belt(id));
                     } else {
-                        self.belt_draft_points.clear();
-                        self.belt_draft_from_building = None;
+                        self.clear_belt_draft();
                     }
                 }
             }
@@ -1000,7 +1196,22 @@ impl PlannerApp {
             ToolMode::Select => {
                 if response.clicked_by(PointerButton::Primary) {
                     if let Some(w) = pointer_world {
-                        if let Some(b) = self
+                        if let Some((bid, port)) = self.find_port_near(w.x, w.y) {
+                            self.tool = ToolMode::Belt;
+                            self.selection = None;
+                            self.belt_draft_from_building = Some(bid);
+                            self.belt_draft_anchors = vec![PortAnchor::directed(
+                                [port.x, port.y],
+                                [port.dir_x, port.dir_y],
+                            )];
+                            self.status_msg = Some((
+                                format!(
+                                    "Belt ({}) started from port. Click destination or press [Esc] to cancel.",
+                                    self.belt_tier.short_label()
+                                ),
+                                false,
+                            ));
+                        } else if let Some(b) = self
                             .blueprint
                             .buildings
                             .iter()
@@ -1019,16 +1230,18 @@ impl PlannerApp {
 
                 if response.drag_started_by(PointerButton::Primary) {
                     if let Some(w) = pointer_world {
-                        if let Some(b) = self
-                            .blueprint
-                            .buildings
-                            .iter()
-                            .rev()
-                            .find(|b| b.contains_point(w.x, w.y))
-                        {
-                            self.dragging_building_id = Some(b.id);
-                            self.selection = Some(Selection::Building(b.id));
-                            self.drag_offset = Vec2::new(b.x - w.x, b.y - w.y);
+                        if self.find_port_near(w.x, w.y).is_none() {
+                            if let Some(b) = self
+                                .blueprint
+                                .buildings
+                                .iter()
+                                .rev()
+                                .find(|b| b.contains_point(w.x, w.y))
+                            {
+                                self.dragging_building_id = Some(b.id);
+                                self.selection = Some(Selection::Building(b.id));
+                                self.drag_offset = Vec2::new(b.x - w.x, b.y - w.y);
+                            }
                         }
                     }
                 }
@@ -1059,7 +1272,7 @@ impl PlannerApp {
     }
 
     fn draw_canvas(&self, painter: &egui::Painter, rect: Rect, hover_pos: Option<Pos2>) {
-        // 1. Cuadrícula de cimientos 8×8m y subcuadrícula 2×2m
+        // 1. 8x8m foundation grid & 2x2m sub-grid
         let top_left_w = self.screen_to_world(rect, rect.min);
         let bot_right_w = self.screen_to_world(rect, rect.max);
 
@@ -1068,7 +1281,6 @@ impl PlannerApp {
         let fx1 = (bot_right_w.x / FOUNDATION_SIZE_M).ceil() as i32 + 1;
         let fy1 = (bot_right_w.y / FOUNDATION_SIZE_M).ceil() as i32 + 1;
 
-        // Cimientos pintados
         for &(fx, fy) in &self.blueprint.foundations {
             if fx < fx0 || fx > fx1 || fy < fy0 || fy > fy1 {
                 continue;
@@ -1094,7 +1306,6 @@ impl PlannerApp {
             }
         }
 
-        // Subcuadrícula 2m cuando hay zoom suficiente
         if self.px_per_m >= 12.0 {
             let sx0 = (top_left_w.x / 2.0).floor() as i32;
             let sy0 = (top_left_w.y / 2.0).floor() as i32;
@@ -1115,7 +1326,6 @@ impl PlannerApp {
             }
         }
 
-        // Líneas maestras de cimientos 8×8m
         let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 140, 168, 52));
         for fx in fx0..=fx1 {
             let x = fx as f32 * FOUNDATION_SIZE_M;
@@ -1130,45 +1340,59 @@ impl PlannerApp {
             painter.line_segment([a, b], grid_stroke);
         }
 
-        // 2. Cintas existentes
+        // 2. Existing belts + overhead bridge markers
         for belt in &self.blueprint.belts {
             let is_sel = self.selection == Some(Selection::Belt(belt.id));
             self.draw_belt(painter, rect, belt, is_sel);
         }
 
-        // Borrador de cinta activa
-        if self.tool == ToolMode::Belt && !self.belt_draft_points.is_empty() {
-            let mut pts: Vec<Pos2> = self
-                .belt_draft_points
+        for crossing in find_belt_crossings(&self.blueprint.belts) {
+            let sp = self.world_to_screen(rect, crossing[0], crossing[1]);
+            painter.circle_filled(sp, 5.5, Color32::from_rgb(18, 22, 29));
+            painter.circle_stroke(sp, 5.5, Stroke::new(1.5_f32, Color32::from_rgb(230, 236, 245)));
+        }
+
+        // Active belt draft preview
+        if self.tool == ToolMode::Belt && !self.belt_draft_anchors.is_empty() {
+            let mut preview_anchors = self.belt_draft_anchors.clone();
+            if let Some(hp) = hover_pos {
+                let w = self.screen_to_world(rect, hp);
+                let (cursor_anchor, _) = self.snap_to_nearby_anchor(w.x, w.y);
+                preview_anchors.push(cursor_anchor);
+            }
+            let routed = self.build_belt_polyline(&preview_anchors);
+            let pts: Vec<Pos2> = routed
                 .iter()
                 .map(|p| self.world_to_screen(rect, p[0], p[1]))
                 .collect();
-            if let Some(hp) = hover_pos {
-                let w = self.screen_to_world(rect, hp);
-                let (pt, _) = self.snap_to_nearby_port(w.x, w.y);
-                let last = *self.belt_draft_points.last().unwrap();
-                if (last[0] - pt[0]).abs() > 0.2 && (last[1] - pt[1]).abs() > 0.2 {
-                    pts.push(self.world_to_screen(rect, pt[0], last[1]));
-                }
-                pts.push(self.world_to_screen(rect, pt[0], pt[1]));
-            }
             for win in pts.windows(2) {
                 painter.line_segment(
                     [win[0], win[1]],
-                    Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(250, 149, 73, 180)),
+                    Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(250, 149, 73, 195)),
                 );
             }
         }
 
-        // 3. Edificios colocados
+        // 3. Placed buildings
+        let hovered_port = if matches!(self.tool, ToolMode::Select | ToolMode::Belt) {
+            hover_pos.and_then(|hp| {
+                let w = self.screen_to_world(rect, hp);
+                self.find_port_near(w.x, w.y)
+            })
+        } else {
+            None
+        };
         let overlaps = self.blueprint.find_overlapping_ids();
         for b in &self.blueprint.buildings {
             let is_sel = self.selection == Some(Selection::Building(b.id));
             let is_bad = overlaps.contains(&b.id);
-            self.draw_building(painter, rect, b, is_sel, is_bad, false);
+            let port_hl = hovered_port
+                .as_ref()
+                .and_then(|(bid, p)| (*bid == b.id).then_some(*p));
+            self.draw_building(painter, rect, b, is_sel, is_bad, false, port_hl);
         }
 
-        // 4. Previsualización fantasma según herramienta activa
+        // 4. Ghost placement preview
         if let Some(hp) = hover_pos {
             let w = self.screen_to_world(rect, hp);
             if self.tool == ToolMode::Foundation {
@@ -1197,7 +1421,7 @@ impl PlannerApp {
                     node_purity: None,
                 };
                 let bad = self.blueprint.overlaps_any(&ghost, None);
-                self.draw_building(painter, rect, &ghost, false, bad, true);
+                self.draw_building(painter, rect, &ghost, false, bad, true, None);
             }
         }
     }
@@ -1231,7 +1455,6 @@ impl PlannerApp {
 
         for win in screen_pts.windows(2) {
             painter.line_segment([win[0], win[1]], Stroke::new(width, color));
-            // Flecha direccional en el punto medio de segmentos largos
             let v = win[1] - win[0];
             let len = v.length();
             if len > 18.0 {
@@ -1284,6 +1507,7 @@ impl PlannerApp {
         selected: bool,
         invalid: bool,
         ghost: bool,
+        hovered_port: Option<WorldPort>,
     ) {
         let (x0, y0, x1, y1) = b.bounds();
         let min_s = self.world_to_screen(rect, x0, y0);
@@ -1323,7 +1547,6 @@ impl PlannerApp {
             Stroke::new(if selected || invalid { 2.4_f32 } else { 1.4_f32 }, border_color),
         );
 
-        // Puertos
         let port_r = (self.px_per_m * 0.22).clamp(2.5, 4.5);
         for p in b.world_ports() {
             let sp = self.world_to_screen(rect, p.x, p.y);
@@ -1332,13 +1555,24 @@ impl PlannerApp {
                 PortKind::Output => Color32::from_rgb(250, 152, 68),
             };
             painter.circle_filled(sp, port_r, p_col);
+            if let Some(hp) = hovered_port {
+                if (hp.x - p.x).abs() < 0.05 && (hp.y - p.y).abs() < 0.05 {
+                    painter.circle_stroke(
+                        sp,
+                        port_r + 3.0,
+                        Stroke::new(1.8_f32, Color32::WHITE),
+                    );
+                }
+            }
         }
 
-        // Etiquetas dentro del edificio
         if self.px_per_m >= 6.5 {
             let center = b_rect.center();
             let font_size = (self.px_per_m * 0.85).clamp(10.0, 13.5);
-            if matches!(b.kind, BuildingKind::Splitter | BuildingKind::Merger | BuildingKind::PowerPoleMk1) {
+            if matches!(
+                b.kind,
+                BuildingKind::Splitter | BuildingKind::Merger | BuildingKind::PowerPoleMk1
+            ) {
                 painter.text(
                     center,
                     Align2::CENTER_CENTER,
@@ -1396,7 +1630,6 @@ fn dist_point_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
 
 fn draw_trash_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     let stroke = Stroke::new(1.4_f32, color);
-    // Asa superior
     let h0 = center + Vec2::new(-2.0, -3.5);
     let h1 = center + Vec2::new(-2.0, -5.2);
     let h2 = center + Vec2::new(2.0, -5.2);
@@ -1405,13 +1638,11 @@ fn draw_trash_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     painter.line_segment([h1, h2], stroke);
     painter.line_segment([h2, h3], stroke);
 
-    // Tapa
     painter.line_segment(
         [center + Vec2::new(-5.2, -3.3), center + Vec2::new(5.2, -3.3)],
         stroke,
     );
 
-    // Cuerpo de la papelera
     let tl = center + Vec2::new(-4.0, -3.3);
     let bl = center + Vec2::new(-3.2, 5.2);
     let br = center + Vec2::new(3.2, 5.2);
@@ -1420,7 +1651,6 @@ fn draw_trash_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     painter.line_segment([bl, br], stroke);
     painter.line_segment([br, tr], stroke);
 
-    // Líneas interiores
     painter.line_segment(
         [center + Vec2::new(-1.3, -1.2), center + Vec2::new(-1.1, 3.4)],
         Stroke::new(1.1_f32, color),

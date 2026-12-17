@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Tamaño estándar de un cimiento de Satisfactory en metros (8m × 8m).
+/// Standard Satisfactory foundation size in meters (8m x 8m).
 pub const FOUNDATION_SIZE_M: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -27,10 +27,10 @@ pub enum PortKind {
 #[derive(Debug, Clone, Copy)]
 pub struct PortDef {
     pub kind: PortKind,
-    /// Desplazamiento local respecto al centro del edificio en metros (Rotation::Deg0 = mirando hacia +Y / Sur).
+    /// Local offset from building center in meters (Rotation::Deg0 faces +Y / South).
     pub local_x: f32,
     pub local_y: f32,
-    /// Vector unitario saliente del puerto en coordenadas locales.
+    /// Outward unit direction vector in local coordinates.
     pub dir_x: f32,
     pub dir_y: f32,
 }
@@ -55,11 +55,11 @@ impl BeltTier {
 
     pub fn label(self) -> &'static str {
         match self {
-            BeltTier::Mk1 => "Cinta Mk.1 (60/m)",
-            BeltTier::Mk2 => "Cinta Mk.2 (120/m)",
-            BeltTier::Mk3 => "Cinta Mk.3 (270/m)",
-            BeltTier::Mk4 => "Cinta Mk.4 (480/m)",
-            BeltTier::Mk5 => "Cinta Mk.5 (780/m)",
+            BeltTier::Mk1 => "Belt Mk.1 (60/m)",
+            BeltTier::Mk2 => "Belt Mk.2 (120/m)",
+            BeltTier::Mk3 => "Belt Mk.3 (270/m)",
+            BeltTier::Mk4 => "Belt Mk.4 (480/m)",
+            BeltTier::Mk5 => "Belt Mk.5 (780/m)",
         }
     }
 
@@ -105,9 +105,9 @@ impl NodePurity {
 
     pub fn label(self) -> &'static str {
         match self {
-            NodePurity::Impure => "Impuro (30/m)",
+            NodePurity::Impure => "Impure (30/m)",
             NodePurity::Normal => "Normal (60/m)",
-            NodePurity::Pure => "Puro (120/m)",
+            NodePurity::Pure => "Pure (120/m)",
         }
     }
 
@@ -172,57 +172,57 @@ impl ItemId {
 
     pub fn label(self) -> &'static str {
         match self {
-            ItemId::IronOre => "Mena de Hierro",
-            ItemId::CopperOre => "Mena de Cobre",
-            ItemId::Limestone => "Caliza",
-            ItemId::Coal => "Carbón",
-            ItemId::IronIngot => "Lingote de Hierro",
-            ItemId::CopperIngot => "Lingote de Cobre",
-            ItemId::SteelIngot => "Lingote de Acero",
-            ItemId::Concrete => "Hormigón",
-            ItemId::IronPlate => "Placa de Hierro",
-            ItemId::IronRod => "Barra de Hierro",
-            ItemId::Screw => "Tornillo",
-            ItemId::Wire => "Alambre",
+            ItemId::IronOre => "Iron Ore",
+            ItemId::CopperOre => "Copper Ore",
+            ItemId::Limestone => "Limestone",
+            ItemId::Coal => "Coal",
+            ItemId::IronIngot => "Iron Ingot",
+            ItemId::CopperIngot => "Copper Ingot",
+            ItemId::SteelIngot => "Steel Ingot",
+            ItemId::Concrete => "Concrete",
+            ItemId::IronPlate => "Iron Plate",
+            ItemId::IronRod => "Iron Rod",
+            ItemId::Screw => "Screw",
+            ItemId::Wire => "Wire",
             ItemId::Cable => "Cable",
-            ItemId::CopperSheet => "Lámina de Cobre",
-            ItemId::SteelBeam => "Viga de Acero",
-            ItemId::SteelPipe => "Tubo de Acero",
-            ItemId::ReinforcedIronPlate => "Placa Reforzada",
+            ItemId::CopperSheet => "Copper Sheet",
+            ItemId::SteelBeam => "Steel Beam",
+            ItemId::SteelPipe => "Steel Pipe",
+            ItemId::ReinforcedIronPlate => "Reinforced Iron Plate",
             ItemId::Rotor => "Rotor",
-            ItemId::ModularFrame => "Marco Modular",
-            ItemId::SmartPlating => "Revestimiento Intel.",
-            ItemId::Stator => "Estator",
+            ItemId::ModularFrame => "Modular Frame",
+            ItemId::SmartPlating => "Smart Plating",
+            ItemId::Stator => "Stator",
             ItemId::Motor => "Motor",
-            ItemId::EncasedIndustrialBeam => "Viga Industrial",
+            ItemId::EncasedIndustrialBeam => "Encased Industrial Beam",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            ItemId::IronOre => "M.Hierro",
-            ItemId::CopperOre => "M.Cobre",
-            ItemId::Limestone => "Caliza",
-            ItemId::Coal => "Carbón",
-            ItemId::IronIngot => "L.Hierro",
-            ItemId::CopperIngot => "L.Cobre",
-            ItemId::SteelIngot => "L.Acero",
-            ItemId::Concrete => "Hormigón",
-            ItemId::IronPlate => "Placas",
-            ItemId::IronRod => "Barras",
-            ItemId::Screw => "Tornillos",
-            ItemId::Wire => "Alambre",
+            ItemId::IronOre => "IronOre",
+            ItemId::CopperOre => "CopOre",
+            ItemId::Limestone => "Limestone",
+            ItemId::Coal => "Coal",
+            ItemId::IronIngot => "IronIng",
+            ItemId::CopperIngot => "CopIng",
+            ItemId::SteelIngot => "SteelIng",
+            ItemId::Concrete => "Concrete",
+            ItemId::IronPlate => "Plates",
+            ItemId::IronRod => "Rods",
+            ItemId::Screw => "Screws",
+            ItemId::Wire => "Wire",
             ItemId::Cable => "Cable",
-            ItemId::CopperSheet => "Lám.Cobre",
-            ItemId::SteelBeam => "Vigas",
-            ItemId::SteelPipe => "Tubos",
-            ItemId::ReinforcedIronPlate => "P.Reforz.",
+            ItemId::CopperSheet => "CopSheet",
+            ItemId::SteelBeam => "Beams",
+            ItemId::SteelPipe => "Pipes",
+            ItemId::ReinforcedIronPlate => "RIP",
             ItemId::Rotor => "Rotor",
-            ItemId::ModularFrame => "M.Modular",
-            ItemId::SmartPlating => "Rev.Intel",
-            ItemId::Stator => "Estator",
+            ItemId::ModularFrame => "ModFrame",
+            ItemId::SmartPlating => "SmartPlt",
+            ItemId::Stator => "Stator",
             ItemId::Motor => "Motor",
-            ItemId::EncasedIndustrialBeam => "V.Industr",
+            ItemId::EncasedIndustrialBeam => "EncBeam",
         }
     }
 
@@ -273,10 +273,10 @@ pub struct RecipeDef {
 }
 
 pub const ALL_RECIPES: &[RecipeDef] = &[
-    // Extractores (base 60/min = nodo Normal en Miner Mk.1)
+    // Extractors (base 60/min = Normal node on Miner Mk.1)
     RecipeDef {
         id: RecipeId::MineIron,
-        label: "Extraer Hierro (Normal 60/m)",
+        label: "Mine Iron Ore (Normal 60/m)",
         building: BuildingKind::MinerMk1,
         inputs: &[],
         output: (ItemId::IronOre, 60.0),
@@ -284,7 +284,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::MineCopper,
-        label: "Extraer Cobre (Normal 60/m)",
+        label: "Mine Copper Ore (Normal 60/m)",
         building: BuildingKind::MinerMk1,
         inputs: &[],
         output: (ItemId::CopperOre, 60.0),
@@ -292,7 +292,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::MineLimestone,
-        label: "Extraer Caliza (Normal 60/m)",
+        label: "Mine Limestone (Normal 60/m)",
         building: BuildingKind::MinerMk1,
         inputs: &[],
         output: (ItemId::Limestone, 60.0),
@@ -300,7 +300,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::MineCoal,
-        label: "Extraer Carbón (Normal 60/m)",
+        label: "Mine Coal (Normal 60/m)",
         building: BuildingKind::MinerMk1,
         inputs: &[],
         output: (ItemId::Coal, 60.0),
@@ -309,7 +309,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     // Smelter
     RecipeDef {
         id: RecipeId::IronIngot,
-        label: "Lingote de Hierro (30 → 30)",
+        label: "Iron Ingot (30 -> 30)",
         building: BuildingKind::Smelter,
         inputs: &[(ItemId::IronOre, 30.0)],
         output: (ItemId::IronIngot, 30.0),
@@ -317,7 +317,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::CopperIngot,
-        label: "Lingote de Cobre (30 → 30)",
+        label: "Copper Ingot (30 -> 30)",
         building: BuildingKind::Smelter,
         inputs: &[(ItemId::CopperOre, 30.0)],
         output: (ItemId::CopperIngot, 30.0),
@@ -326,7 +326,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     // Foundry
     RecipeDef {
         id: RecipeId::SteelIngot,
-        label: "Lingote de Acero (45+45 → 45)",
+        label: "Steel Ingot (45+45 -> 45)",
         building: BuildingKind::Foundry,
         inputs: &[(ItemId::IronOre, 45.0), (ItemId::Coal, 45.0)],
         output: (ItemId::SteelIngot, 45.0),
@@ -335,7 +335,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     // Constructor
     RecipeDef {
         id: RecipeId::Concrete,
-        label: "Hormigón (45 → 15)",
+        label: "Concrete (45 -> 15)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::Limestone, 45.0)],
         output: (ItemId::Concrete, 15.0),
@@ -343,7 +343,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::IronPlate,
-        label: "Placa de Hierro (30 → 20)",
+        label: "Iron Plate (30 -> 20)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::IronIngot, 30.0)],
         output: (ItemId::IronPlate, 20.0),
@@ -351,7 +351,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::IronRod,
-        label: "Barra de Hierro (15 → 15)",
+        label: "Iron Rod (15 -> 15)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::IronIngot, 15.0)],
         output: (ItemId::IronRod, 15.0),
@@ -359,7 +359,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::Screw,
-        label: "Tornillo (10 → 40)",
+        label: "Screw (10 -> 40)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::IronRod, 10.0)],
         output: (ItemId::Screw, 40.0),
@@ -367,7 +367,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::CastScrew,
-        label: "[Alt] Tornillo Fundido (12.5 → 50)",
+        label: "[Alt] Cast Screw (12.5 -> 50)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::IronIngot, 12.5)],
         output: (ItemId::Screw, 50.0),
@@ -375,7 +375,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::Wire,
-        label: "Alambre (15 → 30)",
+        label: "Wire (15 -> 30)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::CopperIngot, 15.0)],
         output: (ItemId::Wire, 30.0),
@@ -383,7 +383,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::Cable,
-        label: "Cable (60 → 30)",
+        label: "Cable (60 -> 30)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::Wire, 60.0)],
         output: (ItemId::Cable, 30.0),
@@ -391,7 +391,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::CopperSheet,
-        label: "Lámina de Cobre (20 → 10)",
+        label: "Copper Sheet (20 -> 10)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::CopperIngot, 20.0)],
         output: (ItemId::CopperSheet, 10.0),
@@ -399,7 +399,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::SteelBeam,
-        label: "Viga de Acero (60 → 15)",
+        label: "Steel Beam (60 -> 15)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::SteelIngot, 60.0)],
         output: (ItemId::SteelBeam, 15.0),
@@ -407,7 +407,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::SteelPipe,
-        label: "Tubo de Acero (30 → 20)",
+        label: "Steel Pipe (30 -> 20)",
         building: BuildingKind::Constructor,
         inputs: &[(ItemId::SteelIngot, 30.0)],
         output: (ItemId::SteelPipe, 20.0),
@@ -416,7 +416,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     // Assembler
     RecipeDef {
         id: RecipeId::ReinforcedIronPlate,
-        label: "Placa Reforzada (30+60 → 5)",
+        label: "Reinforced Iron Plate (30+60 -> 5)",
         building: BuildingKind::Assembler,
         inputs: &[(ItemId::IronPlate, 30.0), (ItemId::Screw, 60.0)],
         output: (ItemId::ReinforcedIronPlate, 5.0),
@@ -424,7 +424,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::Rotor,
-        label: "Rotor (20+100 → 4)",
+        label: "Rotor (20+100 -> 4)",
         building: BuildingKind::Assembler,
         inputs: &[(ItemId::IronRod, 20.0), (ItemId::Screw, 100.0)],
         output: (ItemId::Rotor, 4.0),
@@ -432,7 +432,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::ModularFrame,
-        label: "Marco Modular (3+12 → 2)",
+        label: "Modular Frame (3+12 -> 2)",
         building: BuildingKind::Assembler,
         inputs: &[(ItemId::ReinforcedIronPlate, 3.0), (ItemId::IronRod, 12.0)],
         output: (ItemId::ModularFrame, 2.0),
@@ -440,7 +440,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::SmartPlating,
-        label: "Revest. Inteligente (2+2 → 2)",
+        label: "Smart Plating (2+2 -> 2)",
         building: BuildingKind::Assembler,
         inputs: &[(ItemId::ReinforcedIronPlate, 2.0), (ItemId::Rotor, 2.0)],
         output: (ItemId::SmartPlating, 2.0),
@@ -448,7 +448,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::Stator,
-        label: "Estator (15+40 → 5)",
+        label: "Stator (15+40 -> 5)",
         building: BuildingKind::Assembler,
         inputs: &[(ItemId::SteelPipe, 15.0), (ItemId::Wire, 40.0)],
         output: (ItemId::Stator, 5.0),
@@ -456,7 +456,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::Motor,
-        label: "Motor (10+10 → 5)",
+        label: "Motor (10+10 -> 5)",
         building: BuildingKind::Assembler,
         inputs: &[(ItemId::Rotor, 10.0), (ItemId::Stator, 10.0)],
         output: (ItemId::Motor, 5.0),
@@ -464,7 +464,7 @@ pub const ALL_RECIPES: &[RecipeDef] = &[
     },
     RecipeDef {
         id: RecipeId::EncasedIndustrialBeam,
-        label: "Viga Industrial (24+30 → 6)",
+        label: "Encased Ind. Beam (24+30 -> 6)",
         building: BuildingKind::Assembler,
         inputs: &[(ItemId::SteelBeam, 24.0), (ItemId::Concrete, 30.0)],
         output: (ItemId::EncasedIndustrialBeam, 6.0),
@@ -476,7 +476,7 @@ pub fn recipe_by_id(id: RecipeId) -> &'static RecipeDef {
     ALL_RECIPES
         .iter()
         .find(|r| r.id == id)
-        .expect("RecipeId siempre existe en ALL_RECIPES")
+        .expect("RecipeId always exists in ALL_RECIPES")
 }
 
 pub fn recipes_for_building(kind: BuildingKind) -> Vec<&'static RecipeDef> {
@@ -517,15 +517,15 @@ impl BuildingKind {
     pub fn label(self) -> &'static str {
         match self {
             BuildingKind::MinerMk1 => "Miner Mk.1",
-            BuildingKind::Smelter => "Fundidor (Smelter)",
-            BuildingKind::Foundry => "Fundición (Foundry)",
+            BuildingKind::Smelter => "Smelter",
+            BuildingKind::Foundry => "Foundry",
             BuildingKind::Constructor => "Constructor",
-            BuildingKind::Assembler => "Ensambladora",
-            BuildingKind::Splitter => "Divisor (Splitter)",
-            BuildingKind::Merger => "Unión (Merger)",
-            BuildingKind::StorageContainer => "Contenedor",
-            BuildingKind::BiomassBurner => "Quemador Biomasa",
-            BuildingKind::PowerPoleMk1 => "Poste Eléctrico Mk.1",
+            BuildingKind::Assembler => "Assembler",
+            BuildingKind::Splitter => "Splitter",
+            BuildingKind::Merger => "Merger",
+            BuildingKind::StorageContainer => "Storage Container",
+            BuildingKind::BiomassBurner => "Biomass Burner",
+            BuildingKind::PowerPoleMk1 => "Power Pole Mk.1",
         }
     }
 
@@ -536,15 +536,15 @@ impl BuildingKind {
             BuildingKind::Foundry => "Foundry",
             BuildingKind::Constructor => "Constructor",
             BuildingKind::Assembler => "Assembler",
-            BuildingKind::Splitter => "DIV",
-            BuildingKind::Merger => "UNI",
-            BuildingKind::StorageContainer => "Contenedor",
-            BuildingKind::BiomassBurner => "Biomasa",
-            BuildingKind::PowerPoleMk1 => "Poste",
+            BuildingKind::Splitter => "SPL",
+            BuildingKind::Merger => "MRG",
+            BuildingKind::StorageContainer => "Storage",
+            BuildingKind::BiomassBurner => "Biomass",
+            BuildingKind::PowerPoleMk1 => "Pole",
         }
     }
 
-    /// Ancho y largo en metros (con rotación 0° mirando hacia +Y / Sur).
+    /// Width and length in meters (at 0° rotation facing +Y / South).
     pub fn size_m(self) -> (f32, f32) {
         match self {
             BuildingKind::MinerMk1 => (6.0, 14.0),
@@ -560,7 +560,7 @@ impl BuildingKind {
         }
     }
 
-    /// Consumo eléctrico base en MW (negativo = genera electricidad).
+    /// Base power consumption in MW (negative = generates power).
     pub fn base_power_mw(self) -> f32 {
         match self {
             BuildingKind::MinerMk1 => 5.0,
@@ -732,40 +732,40 @@ impl BuildingKind {
     pub fn build_cost(self) -> &'static [(&'static str, u32)] {
         match self {
             BuildingKind::MinerMk1 => &[
-                ("Minero Portátil", 1),
-                ("Placa de Hierro", 10),
-                ("Hormigón", 10),
+                ("Portable Miner", 1),
+                ("Iron Plate", 10),
+                ("Concrete", 10),
             ],
-            BuildingKind::Smelter => &[("Barra de Hierro", 5), ("Alambre", 8)],
+            BuildingKind::Smelter => &[("Iron Rod", 5), ("Wire", 8)],
             BuildingKind::Foundry => &[
-                ("Marco Modular", 10),
+                ("Modular Frame", 10),
                 ("Rotor", 4),
-                ("Hormigón", 20),
+                ("Concrete", 20),
             ],
-            BuildingKind::Constructor => &[("Placa Reforzada", 2), ("Cable", 8)],
+            BuildingKind::Constructor => &[("Reinforced Iron Plate", 2), ("Cable", 8)],
             BuildingKind::Assembler => &[
-                ("Placa Reforzada", 8),
+                ("Reinforced Iron Plate", 8),
                 ("Rotor", 4),
                 ("Cable", 10),
             ],
-            BuildingKind::Splitter => &[("Placa de Hierro", 2), ("Cable", 2)],
-            BuildingKind::Merger => &[("Placa de Hierro", 2), ("Barra de Hierro", 2)],
-            BuildingKind::StorageContainer => &[("Placa de Hierro", 10), ("Barra de Hierro", 10)],
+            BuildingKind::Splitter => &[("Iron Plate", 2), ("Cable", 2)],
+            BuildingKind::Merger => &[("Iron Plate", 2), ("Iron Rod", 2)],
+            BuildingKind::StorageContainer => &[("Iron Plate", 10), ("Iron Rod", 10)],
             BuildingKind::BiomassBurner => &[
-                ("Placa de Hierro", 15),
-                ("Barra de Hierro", 15),
-                ("Alambre", 25),
+                ("Iron Plate", 15),
+                ("Iron Rod", 15),
+                ("Wire", 25),
             ],
             BuildingKind::PowerPoleMk1 => &[
-                ("Alambre", 3),
-                ("Barra de Hierro", 1),
-                ("Hormigón", 1),
+                ("Wire", 3),
+                ("Iron Rod", 1),
+                ("Concrete", 1),
             ],
         }
     }
 }
 
-/// Calcula el consumo o generación real según el porcentaje de reloj en Satisfactory 1.0.
+/// Computes actual power draw or generation for a given clock percentage in Satisfactory 1.0.
 pub fn power_at_clock(kind: BuildingKind, clock_pct: f32) -> f32 {
     let base = kind.base_power_mw();
     if base == 0.0 {
@@ -773,16 +773,14 @@ pub fn power_at_clock(kind: BuildingKind, clock_pct: f32) -> f32 {
     }
     let ratio = (clock_pct / 100.0).clamp(0.01, 2.5);
     if base < 0.0 {
-        // Generadores: escala linealmente (en Satisfactory 1.0 los generadores escalan lineal)
         base * ratio
     } else {
-        // Máquinas de producción: P = base * (clock / 100)^1.321928
         base * ratio.powf(1.321928)
     }
 }
 
 pub fn add_foundation_cost(totals: &mut BTreeMap<String, u32>, foundation_count: usize) {
     if foundation_count > 0 {
-        *totals.entry("Hormigón".to_string()).or_insert(0) += (foundation_count as u32) * 5;
+        *totals.entry("Concrete".to_string()).or_insert(0) += (foundation_count as u32) * 5;
     }
 }

@@ -3,6 +3,7 @@ use crate::game_data::{
     default_recipe_for_item, power_at_clock, recipe_by_id, BeltTier, BuildingKind, ItemId,
     NodePurity, RecipeId, FOUNDATION_SIZE_M,
 };
+use crate::router::{route_belt, PortAnchor};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -25,7 +26,7 @@ impl Default for OptimizerConfig {
             allowed.insert(b);
         }
         Self {
-            name: "Hormigón Óptimo (Caliza)".to_string(),
+            name: "Limestone -> Concrete (20/m)".to_string(),
             targets: vec![(ItemId::Concrete, 20.0)],
             allowed_buildings: allowed,
             node_purity: NodePurity::Normal,
@@ -39,6 +40,7 @@ impl Default for OptimizerConfig {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct StageNodeSummary {
     pub recipe_id: RecipeId,
     pub item: ItemId,
@@ -68,9 +70,9 @@ pub fn preset_configs(
 ) -> Vec<(&'static str, OptimizerConfig)> {
     vec![
         (
-            "Caliza → Hormigón (20/m)",
+            "Limestone -> Concrete (20/m)",
             OptimizerConfig {
-                name: "Caliza a Hormigón (20/m)".to_string(),
+                name: "Limestone -> Concrete (20/m)".to_string(),
                 targets: vec![(ItemId::Concrete, 20.0)],
                 allowed_buildings: allowed.clone(),
                 node_purity: purity,
@@ -82,9 +84,9 @@ pub fn preset_configs(
             },
         ),
         (
-            "Hierro Inicial (Placas+Barras+Torn.)",
+            "Starter Iron (Plates+Rods+Screws)",
             OptimizerConfig {
-                name: "Hierro Inicial".to_string(),
+                name: "Starter Iron".to_string(),
                 targets: vec![
                     (ItemId::IronPlate, 20.0),
                     (ItemId::IronRod, 20.0),
@@ -100,9 +102,9 @@ pub fn preset_configs(
             },
         ),
         (
-            "Placas Reforzadas (5/m)",
+            "Reinforced Iron Plates (5/m)",
             OptimizerConfig {
-                name: "Placas Reforzadas (5/m)".to_string(),
+                name: "Reinforced Iron Plates (5/m)".to_string(),
                 targets: vec![(ItemId::ReinforcedIronPlate, 5.0)],
                 allowed_buildings: allowed.clone(),
                 node_purity: purity,
@@ -114,9 +116,9 @@ pub fn preset_configs(
             },
         ),
         (
-            "Rotores (4/m)",
+            "Rotors (4/m)",
             OptimizerConfig {
-                name: "Rotores (4/m)".to_string(),
+                name: "Rotors (4/m)".to_string(),
                 targets: vec![(ItemId::Rotor, 4.0)],
                 allowed_buildings: allowed.clone(),
                 node_purity: purity,
@@ -159,17 +161,17 @@ fn collect_demand(
 
     if item.is_raw_ore() {
         if cfg.include_miners && !cfg.allowed_buildings.contains(&BuildingKind::MinerMk1) {
-            return Err("La cadena necesita Miner Mk.1, pero lo desactivaste en las construcciones permitidas.".to_string());
+            return Err("This chain requires Miner Mk.1, which is disabled in allowed buildings.".to_string());
         }
         return Ok(());
     }
 
     let recipe = default_recipe_for_item(item, cfg.use_cast_screw)
-        .ok_or_else(|| format!("No hay receta configurada para {}.", item.label()))?;
+        .ok_or_else(|| format!("No recipe configured for {}.", item.label()))?;
 
     if !cfg.allowed_buildings.contains(&recipe.building) {
         return Err(format!(
-            "Para fabricar {} necesitas '{}' (actívalo en Construcciones permitidas).",
+            "Crafting {} requires '{}' (enable it in Allowed Buildings).",
             item.label(),
             recipe.building.label()
         ));
@@ -190,11 +192,24 @@ fn collect_demand(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PortRef {
+    building_id: u64,
+    anchor: PortAnchor,
+}
+
 struct GroupPlacement {
-    item: ItemId,
     rate: f32,
-    input_ports: Vec<(ItemId, f32, f32, f32)>, // (item, rate_needed, wx, wy)
-    output_port: (f32, f32),
+    input_ports: Vec<(ItemId, f32, PortRef)>,
+    output_port: PortRef,
+}
+
+struct PendingBelt {
+    tier: BeltTier,
+    start: PortRef,
+    end: PortRef,
+    rate_per_min: f32,
+    item: ItemId,
 }
 
 pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, String> {
@@ -206,7 +221,7 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         .collect();
 
     if valid_targets.is_empty() {
-        return Err("Añade al menos 1 salida objetivo mayor que 0/min.".to_string());
+        return Err("Add at least 1 target output greater than 0/min.".to_string());
     }
 
     let mut demand: BTreeMap<ItemId, f32> = BTreeMap::new();
@@ -217,7 +232,6 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
     }
 
     let max_depth = depth_from_target.values().copied().max().unwrap_or(0);
-    // Invertimos profundidad para ir de materias primas (capa 0) -> producto final (capa max_depth)
     let mut layers: Vec<Vec<(ItemId, f32)>> = vec![Vec::new(); max_depth + 1];
     let mut raw_inputs: BTreeMap<ItemId, f32> = BTreeMap::new();
 
@@ -235,20 +249,18 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
     let mut stages: Vec<StageNodeSummary> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut bp = Blueprint::empty(if cfg.name.trim().is_empty() {
-        "Fábrica Óptima".to_string()
+        "Optimal Factory".to_string()
     } else {
         cfg.name.clone()
     });
 
-    // Calculamos consumo/nodos primero y construimos layout fila a fila de arriba (Y=0) hacia abajo (+Y)
     let mut stage_placements: HashMap<ItemId, GroupPlacement> = HashMap::new();
+    let mut pending_belts: Vec<PendingBelt> = Vec::new();
     let mut current_y: f32 = 4.0;
     let mut total_power_mw = 0.0_f32;
     let mut total_power_100_mw = 0.0_f32;
-
     let mut max_layer_width = 24.0_f32;
 
-    // Primera pasada rápida para calcular especificaciones de cada grupo por capa
     struct PlannedGroup {
         item: ItemId,
         recipe_id: RecipeId,
@@ -257,7 +269,6 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         count: usize,
         clock_pct: f32,
         slot_w: f32,
-        machine_w: f32,
         machine_h: f32,
         group_w: f32,
         has_two_inputs: bool,
@@ -318,7 +329,6 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
                 count,
                 clock_pct,
                 slot_w,
-                machine_w: mw,
                 machine_h: mh,
                 group_w,
                 has_two_inputs: rec.inputs.len() >= 2,
@@ -328,8 +338,8 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
 
         if !pg_list.is_empty() {
             let gap = 8.0_f32;
-            let total_w: f32 =
-                pg_list.iter().map(|g| g.group_w).sum::<f32>() + gap * (pg_list.len().saturating_sub(1) as f32);
+            let total_w: f32 = pg_list.iter().map(|g| g.group_w).sum::<f32>()
+                + gap * (pg_list.len().saturating_sub(1) as f32);
             if total_w > max_layer_width {
                 max_layer_width = total_w;
             }
@@ -337,27 +347,24 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         }
     }
 
-    // Colocamos cada capa centrada horizontalmente alrededor de X = center_x
     let center_x = ((max_layer_width * 0.5) / FOUNDATION_SIZE_M).ceil() * FOUNDATION_SIZE_M + 8.0;
 
+    // 1. Place all production stages and their local Splitters/Mergers
     for (layer_idx, pg_list) in planned_layers.iter().enumerate() {
         let any_two_inputs = pg_list.iter().any(|g| g.has_two_inputs);
         let any_multi_or_inputs = layer_idx > 0 || pg_list.iter().any(|g| !g.item.is_raw_ore());
 
-        // Espacio superior para divisores de entrada de esta capa
         if any_two_inputs {
-            current_y += 16.0;
+            current_y += 20.0;
         } else if any_multi_or_inputs {
-            current_y += 10.0;
+            current_y += 14.0;
         }
 
         let max_mh = pg_list.iter().map(|g| g.machine_h).fold(8.0_f32, f32::max);
         let gap = 8.0_f32;
-        let total_w: f32 =
-            pg_list.iter().map(|g| g.group_w).sum::<f32>() + gap * (pg_list.len().saturating_sub(1) as f32);
-        let mut cursor_x = center_x - total_w * 0.5;
-        // Alinear a 2m
-        cursor_x = (cursor_x / 2.0).round() * 2.0;
+        let total_w: f32 = pg_list.iter().map(|g| g.group_w).sum::<f32>()
+            + gap * (pg_list.len().saturating_sub(1) as f32);
+        let mut cursor_x = ((center_x - total_w * 0.5) / 2.0).round() * 2.0;
 
         let machine_center_y = current_y + max_mh * 0.5;
 
@@ -388,9 +395,12 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
                 machine_xs.push(mx);
             }
 
-            // Salida del grupo (directa o con Merger)
+            // Group output
             let output_port = if pg.count == 1 {
-                (machine_xs[0], m_bot)
+                PortRef {
+                    building_id: machine_ids[0],
+                    anchor: PortAnchor::directed([machine_xs[0], m_bot], [0.0, 1.0]),
+                }
             } else if pg.count <= 3 {
                 let merger_y = m_bot + 6.0;
                 let merger_id = bp.alloc_id();
@@ -409,107 +419,125 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
                 let in_tier = choose_belt_tier(per_machine_out, cfg.max_belt, &mut warnings, pg.item);
 
                 for (idx, &mx) in machine_xs.iter().enumerate() {
-                    let bid = bp.alloc_id();
-                    let pts = if (mx - group_cx).abs() < 0.2 {
-                        vec![[mx, m_bot], [group_cx, merger_y - 2.0]]
+                    let (end_pos, end_dir) = if (mx - group_cx).abs() < 0.2 {
+                        ([group_cx, merger_y - 2.0], [0.0, -1.0])
                     } else if mx < group_cx {
-                        vec![[mx, m_bot], [mx, merger_y], [group_cx - 2.0, merger_y]]
+                        ([group_cx - 2.0, merger_y], [-1.0, 0.0])
                     } else {
-                        vec![[mx, m_bot], [mx, merger_y], [group_cx + 2.0, merger_y]]
+                        ([group_cx + 2.0, merger_y], [1.0, 0.0])
                     };
-                    bp.belts.push(BeltSegment {
-                        id: bid,
+                    pending_belts.push(PendingBelt {
                         tier: in_tier,
-                        points: pts,
-                        from_building: Some(machine_ids[idx]),
-                        to_building: Some(merger_id),
-                        rate_per_min: Some(per_machine_out),
-                        item: Some(pg.item),
+                        start: PortRef {
+                            building_id: machine_ids[idx],
+                            anchor: PortAnchor::directed([mx, m_bot], [0.0, 1.0]),
+                        },
+                        end: PortRef {
+                            building_id: merger_id,
+                            anchor: PortAnchor::directed(end_pos, end_dir),
+                        },
+                        rate_per_min: per_machine_out,
+                        item: pg.item,
                     });
                 }
-                (group_cx, merger_y + 2.0)
+
+                PortRef {
+                    building_id: merger_id,
+                    anchor: PortAnchor::directed([group_cx, merger_y + 2.0], [0.0, 1.0]),
+                }
             } else {
-                // Manifold de salida (N >= 4): Merger debajo de cada máquina excepto la última, encadenados de izquierda a derecha
+                // Output manifold (N >= 4)
                 let merger_y = m_bot + 6.0;
                 let per_machine_out = pg.rate / pg.count as f32;
                 let mut prev_merger: Option<(u64, f32)> = None;
-                let mut last_out = (machine_xs[0], m_bot);
+                let mut last_out = PortRef {
+                    building_id: machine_ids[0],
+                    anchor: PortAnchor::directed([machine_xs[0], m_bot], [0.0, 1.0]),
+                };
 
-                for idx in 0..pg.count {
+                for idx in 1..pg.count {
                     let mx = machine_xs[idx];
-                    if idx == 0 {
-                        // Primera máquina entra al primer merger en machine_xs[1]
-                        prev_merger = None;
-                        continue;
-                    }
                     let merger_id = bp.alloc_id();
                     bp.buildings.push(PlacedBuilding {
                         id: merger_id,
                         kind: BuildingKind::Merger,
                         x: mx,
                         y: merger_y,
-                        rotation: Rotation::Deg270, // Recibe Norte (+2y local -> 0,-2) y Oeste (0,-2 -> -2,0), sale Este (+2,0)
+                        rotation: Rotation::Deg270,
                         recipe: None,
                         clock_pct: 100.0,
                         node_purity: None,
                     });
 
-                    // Desde máquina actual (Norte -> merger)
-                    let t_single = choose_belt_tier(per_machine_out, cfg.max_belt, &mut warnings, pg.item);
-                    let b1 = bp.alloc_id();
-                    bp.belts.push(BeltSegment {
-                        id: b1,
+                    let t_single =
+                        choose_belt_tier(per_machine_out, cfg.max_belt, &mut warnings, pg.item);
+                    pending_belts.push(PendingBelt {
                         tier: t_single,
-                        points: vec![[mx, m_bot], [mx, merger_y - 2.0]],
-                        from_building: Some(machine_ids[idx]),
-                        to_building: Some(merger_id),
-                        rate_per_min: Some(per_machine_out),
-                        item: Some(pg.item),
+                        start: PortRef {
+                            building_id: machine_ids[idx],
+                            anchor: PortAnchor::directed([mx, m_bot], [0.0, 1.0]),
+                        },
+                        end: PortRef {
+                            building_id: merger_id,
+                            anchor: PortAnchor::directed([mx, merger_y - 2.0], [0.0, -1.0]),
+                        },
+                        rate_per_min: per_machine_out,
+                        item: pg.item,
                     });
 
-                    // Desde izquierda (primera máquina o merger anterior)
                     let accum_rate = per_machine_out * idx as f32;
-                    let t_accum = choose_belt_tier(accum_rate, cfg.max_belt, &mut warnings, pg.item);
-                    let b2 = bp.alloc_id();
+                    let t_accum =
+                        choose_belt_tier(accum_rate, cfg.max_belt, &mut warnings, pg.item);
                     if let Some((pm_id, pm_x)) = prev_merger {
-                        bp.belts.push(BeltSegment {
-                            id: b2,
+                        pending_belts.push(PendingBelt {
                             tier: t_accum,
-                            points: vec![[pm_x + 2.0, merger_y], [mx - 2.0, merger_y]],
-                            from_building: Some(pm_id),
-                            to_building: Some(merger_id),
-                            rate_per_min: Some(accum_rate),
-                            item: Some(pg.item),
+                            start: PortRef {
+                                building_id: pm_id,
+                                anchor: PortAnchor::directed([pm_x + 2.0, merger_y], [1.0, 0.0]),
+                            },
+                            end: PortRef {
+                                building_id: merger_id,
+                                anchor: PortAnchor::directed([mx - 2.0, merger_y], [-1.0, 0.0]),
+                            },
+                            rate_per_min: accum_rate,
+                            item: pg.item,
                         });
                     } else {
-                        bp.belts.push(BeltSegment {
-                            id: b2,
+                        pending_belts.push(PendingBelt {
                             tier: t_accum,
-                            points: vec![
-                                [machine_xs[0], m_bot],
-                                [machine_xs[0], merger_y],
-                                [mx - 2.0, merger_y],
-                            ],
-                            from_building: Some(machine_ids[0]),
-                            to_building: Some(merger_id),
-                            rate_per_min: Some(accum_rate),
-                            item: Some(pg.item),
+                            start: PortRef {
+                                building_id: machine_ids[0],
+                                anchor: PortAnchor::directed([machine_xs[0], m_bot], [0.0, 1.0]),
+                            },
+                            end: PortRef {
+                                building_id: merger_id,
+                                anchor: PortAnchor::directed([mx - 2.0, merger_y], [-1.0, 0.0]),
+                            },
+                            rate_per_min: accum_rate,
+                            item: pg.item,
                         });
                     }
 
                     prev_merger = Some((merger_id, mx));
-                    last_out = (mx + 2.0, merger_y);
+                    last_out = PortRef {
+                        building_id: merger_id,
+                        anchor: PortAnchor::directed([mx + 2.0, merger_y], [1.0, 0.0]),
+                    };
                 }
                 last_out
             };
 
-            // Entradas del grupo (directa o Splitters)
+            // Group inputs
             let mut input_ports = Vec::new();
             let scale = pg.rate / rec.output.1;
             for (in_idx, &(in_item, in_base_rate)) in rec.inputs.iter().enumerate() {
                 let total_in_rate = in_base_rate * scale;
                 let port_offset_x = if rec.inputs.len() >= 2 {
-                    if in_idx == 0 { -2.0 } else { 2.0 }
+                    if in_idx == 0 {
+                        -2.0
+                    } else {
+                        2.0
+                    }
                 } else {
                     0.0
                 };
@@ -518,8 +546,13 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
                     input_ports.push((
                         in_item,
                         total_in_rate,
-                        machine_xs[0] + port_offset_x,
-                        m_top,
+                        PortRef {
+                            building_id: machine_ids[0],
+                            anchor: PortAnchor::directed(
+                                [machine_xs[0] + port_offset_x, m_top],
+                                [0.0, -1.0],
+                            ),
+                        },
                     ));
                 } else if pg.count <= 3 {
                     let split_y = m_top - if in_idx == 0 { 6.0 } else { 12.0 };
@@ -542,31 +575,48 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
 
                     for (m_idx, &mx) in machine_xs.iter().enumerate() {
                         let target_x = mx + port_offset_x;
-                        let bid = bp.alloc_id();
-                        let pts = if (target_x - split_cx).abs() < 0.2 {
-                            vec![[split_cx, split_y + 2.0], [target_x, m_top]]
+                        let (start_pos, start_dir) = if (target_x - split_cx).abs() < 0.2 {
+                            ([split_cx, split_y + 2.0], [0.0, 1.0])
                         } else if target_x < split_cx {
-                            vec![[split_cx - 2.0, split_y], [target_x, split_y], [target_x, m_top]]
+                            ([split_cx - 2.0, split_y], [-1.0, 0.0])
                         } else {
-                            vec![[split_cx + 2.0, split_y], [target_x, split_y], [target_x, m_top]]
+                            ([split_cx + 2.0, split_y], [1.0, 0.0])
                         };
-                        bp.belts.push(BeltSegment {
-                            id: bid,
+                        pending_belts.push(PendingBelt {
                             tier: out_tier,
-                            points: pts,
-                            from_building: Some(split_id),
-                            to_building: Some(machine_ids[m_idx]),
-                            rate_per_min: Some(per_machine_in),
-                            item: Some(in_item),
+                            start: PortRef {
+                                building_id: split_id,
+                                anchor: PortAnchor::directed(start_pos, start_dir),
+                            },
+                            end: PortRef {
+                                building_id: machine_ids[m_idx],
+                                anchor: PortAnchor::directed([target_x, m_top], [0.0, -1.0]),
+                            },
+                            rate_per_min: per_machine_in,
+                            item: in_item,
                         });
                     }
-                    input_ports.push((in_item, total_in_rate, split_cx, split_y - 2.0));
+
+                    input_ports.push((
+                        in_item,
+                        total_in_rate,
+                        PortRef {
+                            building_id: split_id,
+                            anchor: PortAnchor::directed([split_cx, split_y - 2.0], [0.0, -1.0]),
+                        },
+                    ));
                 } else {
-                    // Manifold de entrada (N >= 4): N-1 Splitters encadenados desde izquierda hacia derecha
+                    // Input manifold (N >= 4)
                     let split_y = m_top - if in_idx == 0 { 6.0 } else { 12.0 };
                     let per_machine_in = total_in_rate / pg.count as f32;
                     let mut prev_split: Option<(u64, f32)> = None;
-                    let mut entry_port = (machine_xs[0] + port_offset_x - 2.0, split_y);
+                    let mut entry_port = PortRef {
+                        building_id: machine_ids[0],
+                        anchor: PortAnchor::directed(
+                            [machine_xs[0] + port_offset_x - 2.0, split_y],
+                            [-1.0, 0.0],
+                        ),
+                    };
 
                     for m_idx in 0..(pg.count - 1) {
                         let sx = machine_xs[m_idx] + port_offset_x;
@@ -576,78 +626,82 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
                             kind: BuildingKind::Splitter,
                             x: sx,
                             y: split_y,
-                            rotation: Rotation::Deg270, // Entra por Oeste (-2,0), sale Sur (0,+2) a máquina y Este (+2,0) a siguiente
+                            rotation: Rotation::Deg270,
                             recipe: None,
                             clock_pct: 100.0,
                             node_purity: None,
                         });
                         if m_idx == 0 {
-                            entry_port = (sx - 2.0, split_y);
+                            entry_port = PortRef {
+                                building_id: split_id,
+                                anchor: PortAnchor::directed([sx - 2.0, split_y], [-1.0, 0.0]),
+                            };
                         }
 
-                        // Hacia máquina actual
                         let t_branch =
                             choose_belt_tier(per_machine_in, cfg.max_belt, &mut warnings, in_item);
-                        let b1 = bp.alloc_id();
-                        bp.belts.push(BeltSegment {
-                            id: b1,
+                        pending_belts.push(PendingBelt {
                             tier: t_branch,
-                            points: vec![[sx, split_y + 2.0], [sx, m_top]],
-                            from_building: Some(split_id),
-                            to_building: Some(machine_ids[m_idx]),
-                            rate_per_min: Some(per_machine_in),
-                            item: Some(in_item),
+                            start: PortRef {
+                                building_id: split_id,
+                                anchor: PortAnchor::directed([sx, split_y + 2.0], [0.0, 1.0]),
+                            },
+                            end: PortRef {
+                                building_id: machine_ids[m_idx],
+                                anchor: PortAnchor::directed([sx, m_top], [0.0, -1.0]),
+                            },
+                            rate_per_min: per_machine_in,
+                            item: in_item,
                         });
 
-                        // Desde splitter anterior
                         if let Some((ps_id, ps_x)) = prev_split {
                             let rem_rate = total_in_rate - per_machine_in * (m_idx as f32);
                             let t_rem =
                                 choose_belt_tier(rem_rate, cfg.max_belt, &mut warnings, in_item);
-                            let b2 = bp.alloc_id();
-                            bp.belts.push(BeltSegment {
-                                id: b2,
+                            pending_belts.push(PendingBelt {
                                 tier: t_rem,
-                                points: vec![[ps_x + 2.0, split_y], [sx - 2.0, split_y]],
-                                from_building: Some(ps_id),
-                                to_building: Some(split_id),
-                                rate_per_min: Some(rem_rate),
-                                item: Some(in_item),
+                                start: PortRef {
+                                    building_id: ps_id,
+                                    anchor: PortAnchor::directed([ps_x + 2.0, split_y], [1.0, 0.0]),
+                                },
+                                end: PortRef {
+                                    building_id: split_id,
+                                    anchor: PortAnchor::directed([sx - 2.0, split_y], [-1.0, 0.0]),
+                                },
+                                rate_per_min: rem_rate,
+                                item: in_item,
                             });
                         }
 
                         prev_split = Some((split_id, sx));
                     }
 
-                    // Última máquina conectada al output Este del último splitter
                     if let Some((last_sid, last_sx)) = prev_split {
                         let last_mx = machine_xs[pg.count - 1] + port_offset_x;
                         let t_last =
                             choose_belt_tier(per_machine_in, cfg.max_belt, &mut warnings, in_item);
-                        let blast = bp.alloc_id();
-                        bp.belts.push(BeltSegment {
-                            id: blast,
+                        pending_belts.push(PendingBelt {
                             tier: t_last,
-                            points: vec![
-                                [last_sx + 2.0, split_y],
-                                [last_mx, split_y],
-                                [last_mx, m_top],
-                            ],
-                            from_building: Some(last_sid),
-                            to_building: Some(machine_ids[pg.count - 1]),
-                            rate_per_min: Some(per_machine_in),
-                            item: Some(in_item),
+                            start: PortRef {
+                                building_id: last_sid,
+                                anchor: PortAnchor::directed([last_sx + 2.0, split_y], [1.0, 0.0]),
+                            },
+                            end: PortRef {
+                                building_id: machine_ids[pg.count - 1],
+                                anchor: PortAnchor::directed([last_mx, m_top], [0.0, -1.0]),
+                            },
+                            rate_per_min: per_machine_in,
+                            item: in_item,
                         });
                     }
 
-                    input_ports.push((in_item, total_in_rate, entry_port.0, entry_port.1));
+                    input_ports.push((in_item, total_in_rate, entry_port));
                 }
             }
 
             stage_placements.insert(
                 pg.item,
                 GroupPlacement {
-                    item: pg.item,
                     rate: pg.rate,
                     input_ports,
                     output_port,
@@ -657,111 +711,23 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
             cursor_x += pg.group_w + gap;
         }
 
-        // Espacio inferior si la capa tuvo Mergers + pasillo de enrutamiento entre capas
         let has_mergers = pg_list.iter().any(|g| g.count > 1);
-        current_y += max_mh + if has_mergers { 16.0 } else { 10.0 };
+        current_y += max_mh + if has_mergers { 18.0 } else { 12.0 };
     }
 
-    // Conectamos salidas de productores con entradas de consumidores entre etapas
-    let mut consumers_by_item: HashMap<ItemId, Vec<(f32, f32, f32)>> = HashMap::new();
+    // 2. Gather ALL destinations (downstream stages and final storage containers)
+    let mut consumers_by_item: HashMap<ItemId, Vec<(f32, PortRef)>> = HashMap::new();
     for gp in stage_placements.values() {
-        for &(in_item, in_rate, ix, iy) in &gp.input_ports {
+        for &(in_item, in_rate, port_ref) in &gp.input_ports {
             consumers_by_item
                 .entry(in_item)
                 .or_default()
-                .push((in_rate, ix, iy));
+                .push((in_rate, port_ref));
         }
     }
 
-    for (prod_item, destinations) in consumers_by_item {
-        let Some(prod) = stage_placements.get(&prod_item) else {
-            continue;
-        };
-        let (px, py) = prod.output_port;
-        if destinations.len() == 1 {
-            let (rate, dx, dy) = destinations[0];
-            let tier = choose_belt_tier(rate, cfg.max_belt, &mut warnings, prod_item);
-            let bid = bp.alloc_id();
-            let mid_y = ((py + dy) * 0.5).round();
-            let pts = if (px - dx).abs() < 0.2 {
-                vec![[px, py], [dx, dy]]
-            } else {
-                vec![[px, py], [px, mid_y], [dx, mid_y], [dx, dy]]
-            };
-            bp.belts.push(BeltSegment {
-                id: bid,
-                tier,
-                points: pts,
-                from_building: None,
-                to_building: None,
-                rate_per_min: Some(rate),
-                item: Some(prod_item),
-            });
-        } else {
-            // Un Splitter distribuidor entre el productor y múltiples grupos consumidores
-            let min_dest_y = destinations
-                .iter()
-                .map(|d| d.2)
-                .fold(f32::INFINITY, f32::min);
-            let split_y = ((py + min_dest_y) * 0.5).min(min_dest_y - 4.0).max(py + 3.0);
-            let split_id = bp.alloc_id();
-            bp.buildings.push(PlacedBuilding {
-                id: split_id,
-                kind: BuildingKind::Splitter,
-                x: px,
-                y: split_y,
-                rotation: Rotation::Deg0,
-                recipe: None,
-                clock_pct: 100.0,
-                node_purity: None,
-            });
-
-            let trunk_tier = choose_belt_tier(prod.rate, cfg.max_belt, &mut warnings, prod_item);
-            let trunk_id = bp.alloc_id();
-            bp.belts.push(BeltSegment {
-                id: trunk_id,
-                tier: trunk_tier,
-                points: vec![[px, py], [px, split_y - 2.0]],
-                from_building: None,
-                to_building: Some(split_id),
-                rate_per_min: Some(prod.rate),
-                item: Some(prod_item),
-            });
-
-            // Ordenar destinos de izquierda a derecha para asignar puertos Oeste, Sur, Este
-            let mut sorted_dests = destinations;
-            sorted_dests.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-            for (idx, (rate, dx, dy)) in sorted_dests.into_iter().enumerate() {
-                let tier = choose_belt_tier(rate, cfg.max_belt, &mut warnings, prod_item);
-                let bid = bp.alloc_id();
-                let (sx, sy) = match idx {
-                    0 => (px - 2.0, split_y),
-                    1 => (px, split_y + 2.0),
-                    _ => (px + 2.0, split_y),
-                };
-                let mid_y = ((sy + dy) * 0.5).round();
-                let pts = if (sx - dx).abs() < 0.2 {
-                    vec![[sx, sy], [dx, dy]]
-                } else {
-                    vec![[sx, sy], [sx, mid_y], [dx, mid_y], [dx, dy]]
-                };
-                bp.belts.push(BeltSegment {
-                    id: bid,
-                    tier,
-                    points: pts,
-                    from_building: Some(split_id),
-                    to_building: None,
-                    rate_per_min: Some(rate),
-                    item: Some(prod_item),
-                });
-            }
-        }
-    }
-
-    // Contenedores de salida final
     if cfg.include_containers {
-        let cont_y = current_y + 7.0;
+        let cont_y = current_y + 8.0;
         let n = valid_targets.len();
         let spacing = 10.0_f32;
         let start_x = center_x - ((n as f32 - 1.0) * spacing) * 0.5;
@@ -779,31 +745,154 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
                 clock_pct: 100.0,
                 node_purity: None,
             });
+            consumers_by_item.entry(t_item).or_default().push((
+                t_rate,
+                PortRef {
+                    building_id: cid,
+                    anchor: PortAnchor::directed([cx, cont_y - 5.0], [0.0, -1.0]),
+                },
+            ));
+        }
+    }
 
-            if let Some(prod) = stage_placements.get(&t_item) {
-                let (px, py) = prod.output_port;
-                let tier = choose_belt_tier(t_rate, cfg.max_belt, &mut warnings, t_item);
-                let bid = bp.alloc_id();
-                let mid_y = ((py + (cont_y - 5.0)) * 0.5).round();
-                let pts = if (px - cx).abs() < 0.2 {
-                    vec![[px, py], [cx, cont_y - 5.0]]
-                } else {
-                    vec![[px, py], [px, mid_y], [cx, mid_y], [cx, cont_y - 5.0]]
+    // 3. Place inter-stage distribution Splitters without overlapping existing buildings
+    for (prod_item, mut destinations) in consumers_by_item {
+        let Some(prod) = stage_placements.get(&prod_item) else {
+            continue;
+        };
+        if destinations.is_empty() {
+            continue;
+        }
+        if destinations.len() == 1 {
+            let (rate, dest_ref) = destinations[0];
+            let tier = choose_belt_tier(rate, cfg.max_belt, &mut warnings, prod_item);
+            pending_belts.push(PendingBelt {
+                tier,
+                start: prod.output_port,
+                end: dest_ref,
+                rate_per_min: rate,
+                item: prod_item,
+            });
+        } else {
+            destinations.sort_by(|a, b| {
+                a.1.anchor.pos[0]
+                    .total_cmp(&b.1.anchor.pos[0])
+                    .then_with(|| a.1.anchor.pos[1].total_cmp(&b.1.anchor.pos[1]))
+            });
+
+            let px = prod.output_port.anchor.pos[0];
+            let py = prod.output_port.anchor.pos[1];
+            let min_dest_y = destinations
+                .iter()
+                .map(|d| d.1.anchor.pos[1])
+                .fold(f32::INFINITY, f32::min);
+            let preferred_y = ((py + min_dest_y) * 0.5)
+                .min(min_dest_y - 4.0)
+                .max(py + 4.0);
+
+            let (sx, sy) = find_free_splitter_spot(&bp, px, preferred_y);
+            let split_id = bp.alloc_id();
+            bp.buildings.push(PlacedBuilding {
+                id: split_id,
+                kind: BuildingKind::Splitter,
+                x: sx,
+                y: sy,
+                rotation: Rotation::Deg0,
+                recipe: None,
+                clock_pct: 100.0,
+                node_purity: None,
+            });
+
+            let trunk_tier = choose_belt_tier(prod.rate, cfg.max_belt, &mut warnings, prod_item);
+            pending_belts.push(PendingBelt {
+                tier: trunk_tier,
+                start: prod.output_port,
+                end: PortRef {
+                    building_id: split_id,
+                    anchor: PortAnchor::directed([sx, sy - 2.0], [0.0, -1.0]),
+                },
+                rate_per_min: prod.rate,
+                item: prod_item,
+            });
+
+            let mut active_split_id = split_id;
+            let mut active_sx = sx;
+            let mut active_sy = sy;
+
+            let total_dests = destinations.len();
+            for (idx, (rate, dest_ref)) in destinations.into_iter().enumerate() {
+                let remaining = total_dests - idx;
+                if idx >= 2 && remaining > 1 {
+                    let (nx, ny) = find_free_splitter_spot(&bp, active_sx + 6.0, active_sy);
+                    let next_split_id = bp.alloc_id();
+                    bp.buildings.push(PlacedBuilding {
+                        id: next_split_id,
+                        kind: BuildingKind::Splitter,
+                        x: nx,
+                        y: ny,
+                        rotation: Rotation::Deg0,
+                        recipe: None,
+                        clock_pct: 100.0,
+                        node_purity: None,
+                    });
+                    let rem_rate = rate * remaining as f32;
+                    let link_tier =
+                        choose_belt_tier(rem_rate, cfg.max_belt, &mut warnings, prod_item);
+                    pending_belts.push(PendingBelt {
+                        tier: link_tier,
+                        start: PortRef {
+                            building_id: active_split_id,
+                            anchor: PortAnchor::directed([active_sx + 2.0, active_sy], [1.0, 0.0]),
+                        },
+                        end: PortRef {
+                            building_id: next_split_id,
+                            anchor: PortAnchor::directed([nx, ny - 2.0], [0.0, -1.0]),
+                        },
+                        rate_per_min: rem_rate,
+                        item: prod_item,
+                    });
+                    active_split_id = next_split_id;
+                    active_sx = nx;
+                    active_sy = ny;
+                }
+
+                let local_slot = if idx < 2 { idx } else { (idx - 2) % 3 };
+                let (out_pos, out_dir) = match local_slot {
+                    0 => ([active_sx - 2.0, active_sy], [-1.0, 0.0]),
+                    1 => ([active_sx, active_sy + 2.0], [0.0, 1.0]),
+                    _ => ([active_sx + 2.0, active_sy], [1.0, 0.0]),
                 };
-                bp.belts.push(BeltSegment {
-                    id: bid,
+                let tier = choose_belt_tier(rate, cfg.max_belt, &mut warnings, prod_item);
+                pending_belts.push(PendingBelt {
                     tier,
-                    points: pts,
-                    from_building: None,
-                    to_building: Some(cid),
-                    rate_per_min: Some(t_rate),
-                    item: Some(t_item),
+                    start: PortRef {
+                        building_id: active_split_id,
+                        anchor: PortAnchor::directed(out_pos, out_dir),
+                    },
+                    end: dest_ref,
+                    rate_per_min: rate,
+                    item: prod_item,
                 });
             }
         }
     }
 
-    // Pintar automáticamente todos los cimientos 8x8m bajo la planta con 1 fila/columna limpia si cabe
+    // 4. Route all belts now that every building is placed
+    for pb in pending_belts {
+        let points = route_belt(pb.start.anchor, pb.end.anchor, &bp.buildings, &bp.belts);
+        let id = bp.alloc_id();
+        bp.belts.push(BeltSegment {
+            id,
+            tier: pb.tier,
+            points,
+            from_building: Some(pb.start.building_id),
+            to_building: Some(pb.end.building_id),
+            rate_per_min: Some(pb.rate_per_min),
+            item: Some(pb.item),
+        });
+    }
+
+    // 5. Paint 8x8m foundations underneath the entire factory
     if let Some((min_x, min_y, max_x, max_y)) = bp.bounding_box_m() {
         let fx0 = (min_x / FOUNDATION_SIZE_M).floor() as i32;
         let fy0 = (min_y / FOUNDATION_SIZE_M).floor() as i32;
@@ -816,11 +905,10 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         }
     }
 
-    // Verificar si algún edificio solapó (seguridad estructural)
     let overlaps = bp.find_overlapping_ids();
     if !overlaps.is_empty() {
         warnings.push(format!(
-            "Aviso: {} edificio(s) quedaron muy juntos en el layout automático; puedes separarlos en el lienzo.",
+            "Warning: {} building(s) are overlapping in the auto-layout; you can move them on the canvas.",
             overlaps.len()
         ));
     }
@@ -835,6 +923,39 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
     })
 }
 
+fn find_free_splitter_spot(bp: &Blueprint, target_x: f32, target_y: f32) -> (f32, f32) {
+    let bx = (target_x / 2.0).round() * 2.0;
+    let by = (target_y / 2.0).round() * 2.0;
+    let offsets = [
+        (0.0, 0.0),
+        (0.0, 2.0),
+        (0.0, -2.0),
+        (4.0, 0.0),
+        (-4.0, 0.0),
+        (6.0, 2.0),
+        (-6.0, 2.0),
+        (0.0, 4.0),
+        (8.0, 0.0),
+        (-8.0, 0.0),
+    ];
+    for (ox, oy) in offsets {
+        let candidate = PlacedBuilding {
+            id: 0,
+            kind: BuildingKind::Splitter,
+            x: bx + ox,
+            y: by + oy,
+            rotation: Rotation::Deg0,
+            recipe: None,
+            clock_pct: 100.0,
+            node_purity: None,
+        };
+        if !bp.overlaps_any(&candidate, None) {
+            return (bx + ox, by + oy);
+        }
+    }
+    (bx, by)
+}
+
 fn choose_belt_tier(
     rate: f32,
     max_belt: BeltTier,
@@ -844,7 +965,7 @@ fn choose_belt_tier(
     let needed = BeltTier::min_for_rate(rate);
     if rate > max_belt.capacity_per_min() + 0.01 {
         let msg = format!(
-            "Caudal de {} ({:.1}/m) supera el límite de tu {} ({:.0}/m).",
+            "Flow of {} ({:.1}/m) exceeds your {} limit ({:.0}/m).",
             item.label(),
             rate,
             max_belt.short_label(),
@@ -860,9 +981,23 @@ fn choose_belt_tier(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::router::blueprint_clipping_belts;
 
     fn all_allowed() -> HashSet<BuildingKind> {
         BuildingKind::OPTIMIZER_MACHINES.into_iter().collect()
+    }
+
+    fn assert_clean_layout(bp: &Blueprint, label: &str) {
+        assert!(
+            bp.find_overlapping_ids().is_empty(),
+            "{label}: no buildings should overlap"
+        );
+        let clips = blueprint_clipping_belts(bp);
+        assert!(
+            clips.is_empty(),
+            "{label}: no belt should clip through machines, found: {:?}",
+            clips
+        );
     }
 
     #[test]
@@ -880,17 +1015,13 @@ mod tests {
         };
         let res = solve_and_generate(&cfg).expect("solve concrete");
         assert_eq!(res.raw_inputs.get(&ItemId::Limestone).copied(), Some(60.0));
-        // 1 Miner (5 MW) + 2 Constructores al 66.67% (~4.68 MW) = ~9.68 MW < 13.0 MW
         assert!(res.total_power_mw < 10.0);
         assert!((res.total_power_100_mw - 13.0).abs() < 0.05);
-        assert!(
-            res.blueprint.find_overlapping_ids().is_empty(),
-            "No debe haber solapamientos en Caliza->Hormigón"
-        );
+        assert_clean_layout(&res.blueprint, "Limestone->Concrete");
     }
 
     #[test]
-    fn test_reinforced_iron_plate_no_overlaps() {
+    fn test_reinforced_iron_plate_no_overlaps_or_clips() {
         let cfg = OptimizerConfig {
             name: "RIP 5".to_string(),
             targets: vec![(ItemId::ReinforcedIronPlate, 5.0)],
@@ -904,10 +1035,7 @@ mod tests {
         };
         let res = solve_and_generate(&cfg).expect("solve RIP");
         assert_eq!(res.raw_inputs.get(&ItemId::IronOre).copied(), Some(60.0));
-        assert!(
-            res.blueprint.find_overlapping_ids().is_empty(),
-            "No debe haber solapamientos en Placas Reforzadas"
-        );
+        assert_clean_layout(&res.blueprint, "Reinforced Iron Plate 5/m");
     }
 
     #[test]
@@ -919,12 +1047,12 @@ mod tests {
             allowed_buildings: allowed,
             ..Default::default()
         };
-        let err = solve_and_generate(&cfg).expect_err("Debe fallar sin Ensambladora");
-        assert!(err.contains("Ensambladora"));
+        let err = solve_and_generate(&cfg).expect_err("Should fail without Assembler");
+        assert!(err.contains("Assembler"));
     }
 
     #[test]
-    fn test_starter_iron_multi_target_no_overlaps() {
+    fn test_starter_iron_multi_target_no_overlaps_or_clips() {
         let cfg = OptimizerConfig {
             name: "Starter Iron".to_string(),
             targets: vec![
@@ -941,9 +1069,28 @@ mod tests {
             include_containers: true,
         };
         let res = solve_and_generate(&cfg).expect("solve starter iron");
-        assert!(
-            res.blueprint.find_overlapping_ids().is_empty(),
-            "No debe haber solapamientos en Hierro Inicial"
-        );
+        assert_clean_layout(&res.blueprint, "Starter Iron");
+    }
+
+    #[test]
+    fn test_rotor_and_modular_frame_no_overlaps_or_clips() {
+        for (name, target) in [
+            ("Rotors 4/m", (ItemId::Rotor, 4.0)),
+            ("Modular Frame 2/m", (ItemId::ModularFrame, 2.0)),
+        ] {
+            let cfg = OptimizerConfig {
+                name: name.to_string(),
+                targets: vec![target],
+                allowed_buildings: all_allowed(),
+                node_purity: NodePurity::Normal,
+                max_belt: BeltTier::Mk2,
+                underclock_symmetric: true,
+                use_cast_screw: false,
+                include_miners: true,
+                include_containers: true,
+            };
+            let res = solve_and_generate(&cfg).expect(name);
+            assert_clean_layout(&res.blueprint, name);
+        }
     }
 }

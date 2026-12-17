@@ -1,8 +1,8 @@
 [package]
 name = "satisfactory-planner"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Planificador ultraligero y auto-optimizador de fábricas para Satisfactory sobre cuadrícula de cimientos 8x8m"
+description = "Ultralight Rust CAD blueprint planner and factory auto-optimizer for Satisfactory on an 8x8m foundation grid"
 
 [dependencies]
 eframe = "0.29.1"

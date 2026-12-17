@@ -27,10 +27,10 @@ impl Rotation {
 
     pub fn label(self) -> &'static str {
         match self {
-            Rotation::Deg0 => "0° (Sur)",
-            Rotation::Deg90 => "90° (Oeste)",
-            Rotation::Deg180 => "180° (Norte)",
-            Rotation::Deg270 => "270° (Este)",
+            Rotation::Deg0 => "0° (South)",
+            Rotation::Deg90 => "90° (West)",
+            Rotation::Deg180 => "180° (North)",
+            Rotation::Deg270 => "270° (East)",
         }
     }
 
@@ -55,9 +55,9 @@ impl Rotation {
 pub struct PlacedBuilding {
     pub id: u64,
     pub kind: BuildingKind,
-    /// Centro X en metros (mundo).
+    /// World center X in meters.
     pub x: f32,
-    /// Centro Y en metros (mundo).
+    /// World center Y in meters.
     pub y: f32,
     pub rotation: Rotation,
     pub recipe: Option<RecipeId>,
@@ -164,7 +164,7 @@ impl Blueprint {
     }
 
     pub fn new_starter() -> Self {
-        let mut bp = Self::empty("Plataforma Inicial (3x5)");
+        let mut bp = Self::empty("Starter Platform (3x5)");
         for fx in 0..3 {
             for fy in 0..5 {
                 bp.foundations.insert((fx, fy));
@@ -315,6 +315,7 @@ impl Blueprint {
     }
 }
 
+#[allow(dead_code)]
 pub struct BlueprintStats {
     pub foundation_count: usize,
     pub building_count: usize,
@@ -353,7 +354,7 @@ pub fn sanitize_filename(name: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches('_');
     if trimmed.is_empty() {
-        "plano_satisfactory".to_string()
+        "satisfactory_blueprint".to_string()
     } else {
         trimmed.to_string()
     }
@@ -361,11 +362,10 @@ pub fn sanitize_filename(name: &str) -> String {
 
 pub fn save_blueprint(bp: &Blueprint) -> Result<PathBuf, String> {
     let dir = blueprints_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("No se pudo crear carpeta blueprints: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create blueprints folder: {e}"))?;
     let path = dir.join(format!("{}.json", sanitize_filename(&bp.name)));
-    let json =
-        serde_json::to_string_pretty(bp).map_err(|e| format!("Error al serializar: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Error al escribir archivo: {e}"))?;
+    let json = serde_json::to_string_pretty(bp).map_err(|e| format!("Serialization error: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Failed to write file: {e}"))?;
     Ok(path)
 }
 
@@ -383,8 +383,8 @@ pub fn list_saved_blueprints() -> Vec<PathBuf> {
 }
 
 pub fn load_blueprint(path: &Path) -> Result<Blueprint, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("No se pudo leer archivo: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("JSON inválido: {e}"))
+    let text = fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))
 }
 
 #[cfg(test)]
@@ -406,7 +406,7 @@ mod tests {
         let b = PlacedBuilding {
             id: 2,
             kind: BuildingKind::Constructor,
-            x: 12.0, // Constructor tiene 8m de ancho -> toca borde sin solapar
+            x: 12.0, // Constructor is 8m wide -> edge-to-edge without overlap
             y: 12.0,
             rotation: Rotation::Deg0,
             recipe: Some(RecipeId::Concrete),

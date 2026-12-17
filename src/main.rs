@@ -4,6 +4,8 @@ mod app;
 mod blueprint;
 mod game_data;
 mod optimizer;
+mod router;
+mod updater;
 
 use app::PlannerApp;
 use eframe::egui;
@@ -17,7 +19,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "FICSIT CAD · Planificador y Optimizador Satisfactory",
+        "FICSIT CAD · Satisfactory Factory Planner & Optimizer",
         options,
         Box::new(|cc| Ok(Box::new(PlannerApp::new(cc)))),
     )
