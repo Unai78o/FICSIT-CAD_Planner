@@ -132,7 +132,11 @@ pub struct BeltSegment {
     pub tier: BeltTier,
     pub points: Vec<[f32; 2]>,
     pub from_building: Option<u64>,
+    #[serde(default)]
+    pub from_port_idx: Option<usize>,
     pub to_building: Option<u64>,
+    #[serde(default)]
+    pub to_port_idx: Option<usize>,
     pub rate_per_min: Option<f32>,
     pub item: Option<ItemId>,
 }
@@ -219,15 +223,124 @@ impl Blueprint {
         for belt in &mut self.belts {
             if belt.from_building == Some(id) {
                 belt.from_building = None;
+                belt.from_port_idx = None;
             }
             if belt.to_building == Some(id) {
                 belt.to_building = None;
+                belt.to_port_idx = None;
             }
         }
     }
 
     pub fn remove_belt(&mut self, id: u64) {
         self.belts.retain(|b| b.id != id);
+    }
+
+    pub fn find_port_index(
+        &self,
+        building_id: u64,
+        pos: [f32; 2],
+        expected_kind: Option<PortKind>,
+    ) -> Option<usize> {
+        find_port_index_in(&self.buildings, building_id, pos, expected_kind)
+    }
+
+    pub fn get_world_port(&self, building_id: u64, port_idx: usize) -> Option<WorldPort> {
+        get_world_port_in(&self.buildings, building_id, port_idx)
+    }
+
+    pub fn repair_belt_port_links(&mut self) {
+        for belt in &mut self.belts {
+            if let (Some(bid), None, Some(&first)) =
+                (belt.from_building, belt.from_port_idx, belt.points.first())
+            {
+                belt.from_port_idx =
+                    find_port_index_in(&self.buildings, bid, first, Some(PortKind::Output))
+                        .or_else(|| find_port_index_in(&self.buildings, bid, first, None));
+            }
+            if let (Some(bid), None, Some(&last)) =
+                (belt.to_building, belt.to_port_idx, belt.points.last())
+            {
+                belt.to_port_idx =
+                    find_port_index_in(&self.buildings, bid, last, Some(PortKind::Input))
+                        .or_else(|| find_port_index_in(&self.buildings, bid, last, None));
+            }
+        }
+    }
+
+    pub fn reroute_connected_belts(&mut self, building_id: u64, allow_belt_overlap: bool) {
+        self.repair_belt_port_links();
+        let affected_indices: Vec<usize> = self
+            .belts
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.from_building == Some(building_id) || b.to_building == Some(building_id)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        for idx in affected_indices {
+            let belt_id = self.belts[idx].id;
+            let from_building = self.belts[idx].from_building;
+            let from_port_idx = self.belts[idx].from_port_idx;
+            let to_building = self.belts[idx].to_building;
+            let to_port_idx = self.belts[idx].to_port_idx;
+
+            let start_anchor = match (from_building, from_port_idx) {
+                (Some(bid), Some(pidx)) => {
+                    if let Some(wp) = get_world_port_in(&self.buildings, bid, pidx) {
+                        crate::router::PortAnchor::directed([wp.x, wp.y], [wp.dir_x, wp.dir_y])
+                    } else if let Some(&first) = self.belts[idx].points.first() {
+                        crate::router::PortAnchor::free(first)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => {
+                    if let Some(&first) = self.belts[idx].points.first() {
+                        crate::router::PortAnchor::free(first)
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            let end_anchor = match (to_building, to_port_idx) {
+                (Some(bid), Some(pidx)) => {
+                    if let Some(wp) = get_world_port_in(&self.buildings, bid, pidx) {
+                        crate::router::PortAnchor::directed([wp.x, wp.y], [wp.dir_x, wp.dir_y])
+                    } else if let Some(&last) = self.belts[idx].points.last() {
+                        crate::router::PortAnchor::free(last)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => {
+                    if let Some(&last) = self.belts[idx].points.last() {
+                        crate::router::PortAnchor::free(last)
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            let other_belts: Vec<BeltSegment> = self
+                .belts
+                .iter()
+                .filter(|b| b.id != belt_id)
+                .cloned()
+                .collect();
+
+            let new_points = crate::router::route_belt(
+                start_anchor,
+                end_anchor,
+                &self.buildings,
+                &other_belts,
+                allow_belt_overlap,
+            );
+            self.belts[idx].points = new_points;
+        }
     }
 
     pub fn bounding_box_m(&self) -> Option<(f32, f32, f32, f32)> {
@@ -275,6 +388,8 @@ impl Blueprint {
         let mut generated_mw = 0.0_f32;
         let mut building_counts: BTreeMap<BuildingKind, u32> = BTreeMap::new();
         let mut bom: BTreeMap<String, u32> = BTreeMap::new();
+        let mut item_consumption: BTreeMap<ItemId, f32> = BTreeMap::new();
+        let mut item_production: BTreeMap<ItemId, f32> = BTreeMap::new();
         let mut item_balance: BTreeMap<ItemId, f32> = BTreeMap::new();
 
         for b in &self.buildings {
@@ -297,10 +412,14 @@ impl Blueprint {
                 let rec = recipe_by_id(rec_id);
                 let scale = (b.clock_pct / 100.0) * b.purity_multiplier();
                 for &(in_item, in_rate) in rec.inputs {
-                    *item_balance.entry(in_item).or_insert(0.0) -= in_rate * scale;
+                    let amt = in_rate * scale;
+                    *item_consumption.entry(in_item).or_insert(0.0) += amt;
+                    *item_balance.entry(in_item).or_insert(0.0) -= amt;
                 }
                 let (out_item, out_rate) = rec.output;
-                *item_balance.entry(out_item).or_insert(0.0) += out_rate * scale;
+                let out_amt = out_rate * scale;
+                *item_production.entry(out_item).or_insert(0.0) += out_amt;
+                *item_balance.entry(out_item).or_insert(0.0) += out_amt;
             }
         }
 
@@ -314,6 +433,8 @@ impl Blueprint {
             generated_mw,
             building_counts,
             bom,
+            item_consumption,
+            item_production,
             item_balance,
         }
     }
@@ -328,6 +449,8 @@ pub struct BlueprintStats {
     pub generated_mw: f32,
     pub building_counts: BTreeMap<BuildingKind, u32>,
     pub bom: BTreeMap<String, u32>,
+    pub item_consumption: BTreeMap<ItemId, f32>,
+    pub item_production: BTreeMap<ItemId, f32>,
     pub item_balance: BTreeMap<ItemId, f32>,
 }
 
@@ -386,9 +509,45 @@ pub fn list_saved_blueprints() -> Vec<PathBuf> {
     files
 }
 
+fn find_port_index_in(
+    buildings: &[PlacedBuilding],
+    building_id: u64,
+    pos: [f32; 2],
+    expected_kind: Option<PortKind>,
+) -> Option<usize> {
+    let b = buildings.iter().find(|b| b.id == building_id)?;
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, p) in b.world_ports().into_iter().enumerate() {
+        if expected_kind.map_or(false, |k| p.kind != k) {
+            continue;
+        }
+        let d = ((p.x - pos[0]).powi(2) + (p.y - pos[1]).powi(2)).sqrt();
+        if d <= 1.5 && best.map_or(true, |(_, bd)| d < bd) {
+            best = Some((idx, d));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+fn get_world_port_in(
+    buildings: &[PlacedBuilding],
+    building_id: u64,
+    port_idx: usize,
+) -> Option<WorldPort> {
+    buildings
+        .iter()
+        .find(|b| b.id == building_id)?
+        .world_ports()
+        .into_iter()
+        .nth(port_idx)
+}
+
 pub fn load_blueprint(path: &Path) -> Result<Blueprint, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))
+    let mut bp: Blueprint =
+        serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))?;
+    bp.repair_belt_port_links();
+    Ok(bp)
 }
 
 #[cfg(test)]
@@ -445,5 +604,74 @@ mod tests {
         let parsed: Blueprint = serde_json::from_str(&raw).expect("deserialize");
         assert_eq!(parsed.buildings.len(), 1);
         assert_eq!(parsed.foundations.len(), 15);
+    }
+
+    #[test]
+    fn test_moving_and_rotating_building_keeps_belts_attached() {
+        let mut bp = Blueprint::new_starter();
+        let smelter_id = bp.alloc_id();
+        bp.buildings.push(PlacedBuilding {
+            id: smelter_id,
+            kind: BuildingKind::Smelter,
+            x: 8.0,
+            y: 12.0,
+            rotation: Rotation::Deg0,
+            recipe: Some(RecipeId::IronIngot),
+            clock_pct: 100.0,
+            node_purity: None,
+        });
+        let ctor_id = bp.alloc_id();
+        bp.buildings.push(PlacedBuilding {
+            id: ctor_id,
+            kind: BuildingKind::Constructor,
+            x: 8.0,
+            y: 28.0,
+            rotation: Rotation::Deg0,
+            recipe: Some(RecipeId::IronPlate),
+            clock_pct: 100.0,
+            node_purity: None,
+        });
+
+        let out_wp = bp.get_world_port(smelter_id, 1).expect("smelter output port");
+        let in_wp = bp.get_world_port(ctor_id, 0).expect("constructor input port");
+        let belt_id = bp.alloc_id();
+        let initial_pts = crate::router::route_belt(
+            crate::router::PortAnchor::directed([out_wp.x, out_wp.y], [out_wp.dir_x, out_wp.dir_y]),
+            crate::router::PortAnchor::directed([in_wp.x, in_wp.y], [in_wp.dir_x, in_wp.dir_y]),
+            &bp.buildings,
+            &[],
+            false,
+        );
+        bp.belts.push(BeltSegment {
+            id: belt_id,
+            tier: BeltTier::Mk1,
+            points: initial_pts,
+            from_building: Some(smelter_id),
+            from_port_idx: Some(1),
+            to_building: Some(ctor_id),
+            to_port_idx: Some(0),
+            rate_per_min: Some(30.0),
+            item: Some(ItemId::IronIngot),
+        });
+
+        // Move and rotate the Constructor
+        if let Some(c) = bp.buildings.iter_mut().find(|b| b.id == ctor_id) {
+            c.x = 20.0;
+            c.y = 26.0;
+            c.rotation = Rotation::Deg90;
+        }
+        bp.reroute_connected_belts(ctor_id, false);
+
+        let moved_in = bp.get_world_port(ctor_id, 0).expect("moved input port");
+        let belt = bp.belts.iter().find(|b| b.id == belt_id).unwrap();
+        let first = belt.points.first().unwrap();
+        let last = belt.points.last().unwrap();
+        assert!((first[0] - out_wp.x).abs() < 0.05 && (first[1] - out_wp.y).abs() < 0.05);
+        assert!(
+            (last[0] - moved_in.x).abs() < 0.05 && (last[1] - moved_in.y).abs() < 0.05,
+            "Belt end {:?} did not stay attached to moved/rotated port {:?}",
+            last,
+            [moved_in.x, moved_in.y]
+        );
     }
 }
