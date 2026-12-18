@@ -8,6 +8,82 @@ use crate::router::{
     route_belt_with_reservations, route_conduit_with_reservations, PortAnchor,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const MAX_OPTIMIZER_MACHINES: usize = 2_500;
+const MAX_PARALLEL_TREE_MACHINES_COMPACT: usize = 120;
+const MAX_PARALLEL_TREE_MACHINES_NO_OVERLAP: usize = 1_200;
+
+#[derive(Debug, Clone)]
+pub struct OptimizerProgress {
+    pub fraction: f32,
+    pub stage: String,
+    pub detail: String,
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        Err("Factory generation cancelled.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn paint_foundations_smart(bp: &mut Blueprint) {
+    let Some((min_x, min_y, max_x, max_y)) = bp.bounding_box_m() else {
+        return;
+    };
+    let fx0 = (min_x / FOUNDATION_SIZE_M).floor() as i32;
+    let fy0 = (min_y / FOUNDATION_SIZE_M).floor() as i32;
+    let fx1 = ((max_x - 0.01) / FOUNDATION_SIZE_M).floor() as i32;
+    let fy1 = ((max_y - 0.01) / FOUNDATION_SIZE_M).floor() as i32;
+    let span_x = (fx1 - fx0).max(0) as u64 + 1;
+    let span_y = (fy1 - fy0).max(0) as u64 + 1;
+    if span_x.saturating_mul(span_y) <= 16_000 {
+        for fx in fx0..=fx1 {
+            for fy in fy0..=fy1 {
+                bp.foundations.insert((fx, fy));
+            }
+        }
+        return;
+    }
+
+    // For very wide/sprawling mega-factories, paint foundations around actual buildings & conduits
+    // instead of filling hundreds of thousands of empty tiles.
+    for b in &bp.buildings {
+        let (x0, y0, x1, y1) = b.bounds();
+        let bx0 = (x0 / FOUNDATION_SIZE_M).floor() as i32 - 1;
+        let by0 = (y0 / FOUNDATION_SIZE_M).floor() as i32 - 1;
+        let bx1 = ((x1 - 0.01) / FOUNDATION_SIZE_M).floor() as i32 + 1;
+        let by1 = ((y1 - 0.01) / FOUNDATION_SIZE_M).floor() as i32 + 1;
+        for fx in bx0..=bx1 {
+            for fy in by0..=by1 {
+                bp.foundations.insert((fx, fy));
+            }
+        }
+    }
+    let paint_path = |foundations: &mut HashSet<(i32, i32)>, pts: &[[f32; 2]]| {
+        for win in pts.windows(2) {
+            let a = win[0];
+            let b = win[1];
+            let px0 = (a[0].min(b[0]) / FOUNDATION_SIZE_M).floor() as i32;
+            let py0 = (a[1].min(b[1]) / FOUNDATION_SIZE_M).floor() as i32;
+            let px1 = (a[0].max(b[0]) / FOUNDATION_SIZE_M).floor() as i32;
+            let py1 = (a[1].max(b[1]) / FOUNDATION_SIZE_M).floor() as i32;
+            for fx in px0..=px1 {
+                for fy in py0..=py1 {
+                    foundations.insert((fx, fy));
+                }
+            }
+        }
+    };
+    for belt in &bp.belts {
+        paint_path(&mut bp.foundations, &belt.points);
+    }
+    for pipe in &bp.pipes {
+        paint_path(&mut bp.foundations, &pipe.points);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OptimizerConfig {
@@ -458,6 +534,22 @@ struct PendingBelt {
 }
 
 pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, String> {
+    let cancel = AtomicBool::new(false);
+    solve_and_generate_with_progress(cfg, &cancel, &mut |_| {})
+}
+
+pub fn solve_and_generate_with_progress(
+    cfg: &OptimizerConfig,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(OptimizerProgress),
+) -> Result<OptimizationResult, String> {
+    check_cancel(cancel)?;
+    on_progress(OptimizerProgress {
+        fraction: 0.04,
+        stage: "Calculating production chain...".to_string(),
+        detail: "Resolving recipes & raw inputs".to_string(),
+    });
+
     let valid_targets: Vec<(ItemId, f32)> = cfg
         .targets
         .iter()
@@ -510,9 +602,76 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
                         )
                 })
         });
-    if needs_modular_engine {
-        return solve_planar_modular(cfg, &valid_targets, &demand, &raw_inputs);
+    // Also go straight to the 0-crossing planar engine when no-overlap mode is active
+    // and any 2-input stage has >= 2 machines (which mathematically requires bridges in a
+    // shared 2-rail layered manifold), avoiding a wasted layered pass.
+    let no_overlap_needs_planar = !cfg.allow_belt_overlap
+        && demand.iter().any(|(&it, &rate)| {
+            !it.is_raw_resource()
+                && default_recipe_for_item(it, cfg.use_cast_screw).map_or(false, |r| {
+                    let per = if cfg.use_overclock {
+                        r.output.1 * 2.5
+                    } else {
+                        r.output.1
+                    };
+                    r.inputs.len() >= 2 && (rate / per.max(0.01)).ceil() as usize >= 2
+                })
+        });
+    if needs_modular_engine || no_overlap_needs_planar {
+        return solve_planar_modular(
+            cfg,
+            &valid_targets,
+            &demand,
+            &raw_inputs,
+            cancel,
+            on_progress,
+        );
     }
+
+    // Estimate total machines upfront so absurdly huge requests fail cleanly instead of OOMing.
+    let mut est_machines: usize = 0;
+    for (&item, &rate) in &demand {
+        if item.is_raw_resource() {
+            if cfg.include_miners {
+                if let Ok((_, _, base_out, _)) = extractor_for_raw_resource(item, rate, cfg) {
+                    let cap = if item.is_fluid() {
+                        base_out.min(cfg.max_pipe.capacity_per_min())
+                    } else {
+                        base_out.min(cfg.max_belt.capacity_per_min())
+                    };
+                    let denom = if cfg.use_overclock {
+                        (base_out * 2.5).min(if item.is_fluid() {
+                            cfg.max_pipe.capacity_per_min()
+                        } else {
+                            cfg.max_belt.capacity_per_min()
+                        })
+                    } else {
+                        cap
+                    };
+                    est_machines = est_machines.saturating_add((rate / denom.max(0.01)).ceil() as usize);
+                }
+            }
+        } else if let Some(rec) = default_recipe_for_item(item, cfg.use_cast_screw) {
+            let denom = if cfg.use_overclock {
+                rec.output.1 * 2.5
+            } else {
+                rec.output.1
+            };
+            est_machines = est_machines.saturating_add((rate / denom.max(0.01)).ceil() as usize);
+        }
+    }
+    if est_machines > MAX_OPTIMIZER_MACHINES {
+        return Err(format!(
+            "This factory requires ~{} machines (limit is {}). Lower target rates, enable Overclocking, or use higher Miner/Belt tiers.",
+            est_machines, MAX_OPTIMIZER_MACHINES
+        ));
+    }
+
+    on_progress(OptimizerProgress {
+        fraction: 0.14,
+        stage: "Planning machine stages & overclocking...".to_string(),
+        detail: format!("~{} production/extraction machines", est_machines),
+    });
 
     let mut stages: Vec<StageNodeSummary> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -1529,7 +1688,15 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
             .then_with(|| da.total_cmp(&db))
     });
 
-    for pb in pending_belts {
+    let total_belts = pending_belts.len();
+    on_progress(OptimizerProgress {
+        fraction: 0.30,
+        stage: "Routing conveyor belts...".to_string(),
+        detail: format!("0 / {} belts ({} buildings)", total_belts, bp.buildings.len()),
+    });
+
+    for (bi, pb) in pending_belts.into_iter().enumerate() {
+        check_cancel(cancel)?;
         let points = route_belt_with_reservations(
             pb.start.anchor,
             pb.end.anchor,
@@ -1556,26 +1723,53 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
             rate_per_min: Some(pb.rate_per_min),
             item: Some(pb.item),
         });
+        if total_belts > 0 && (bi % 4 == 0 || bi + 1 == total_belts) {
+            let frac = 0.30 + 0.58 * ((bi + 1) as f32 / total_belts as f32);
+            on_progress(OptimizerProgress {
+                fraction: frac,
+                stage: "Routing conveyor belts...".to_string(),
+                detail: format!("{} / {} belts", bi + 1, total_belts),
+            });
+        }
     }
 
     if !cfg.allow_belt_overlap {
+        check_cancel(cancel)?;
         let compact_crossings = find_conduit_crossings(&bp.belts, &bp.pipes).len();
         let compact_collinear = find_conduit_collinear_overlaps(&bp.belts, &bp.pipes).len();
         if compact_crossings > 0 || compact_collinear > 0 {
-            if let Ok(planar_res) = solve_planar_modular(cfg, &valid_targets, &demand, &raw_inputs)
-            {
-                let planar_crossings =
-                    find_conduit_crossings(&planar_res.blueprint.belts, &planar_res.blueprint.pipes)
-                        .len();
-                let planar_collinear = find_conduit_collinear_overlaps(
-                    &planar_res.blueprint.belts,
-                    &planar_res.blueprint.pipes,
-                )
-                .len();
-                if (planar_crossings + planar_collinear) < (compact_crossings + compact_collinear)
-                {
-                    return Ok(planar_res);
+            on_progress(OptimizerProgress {
+                fraction: 0.32,
+                stage: "Optimizing 0-crossing planar layout...".to_string(),
+                detail: "Eliminating belt bridges".to_string(),
+            });
+            match solve_planar_modular(
+                cfg,
+                &valid_targets,
+                &demand,
+                &raw_inputs,
+                cancel,
+                on_progress,
+            ) {
+                Ok(planar_res) => {
+                    let planar_crossings = find_conduit_crossings(
+                        &planar_res.blueprint.belts,
+                        &planar_res.blueprint.pipes,
+                    )
+                    .len();
+                    let planar_collinear = find_conduit_collinear_overlaps(
+                        &planar_res.blueprint.belts,
+                        &planar_res.blueprint.pipes,
+                    )
+                    .len();
+                    if (planar_crossings + planar_collinear)
+                        < (compact_crossings + compact_collinear)
+                    {
+                        return Ok(planar_res);
+                    }
                 }
+                Err(e) if e.contains("cancelled") => return Err(e),
+                Err(_) => {}
             }
             warnings.push(format!(
                 "{} perpendicular bridge crossing(s) (inevitable in 2D for 2-input manifolds) and {} collinear overlap(s).",
@@ -1585,18 +1779,12 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         }
     }
 
-    // 5. Paint 8x8m foundations underneath the entire factory
-    if let Some((min_x, min_y, max_x, max_y)) = bp.bounding_box_m() {
-        let fx0 = (min_x / FOUNDATION_SIZE_M).floor() as i32;
-        let fy0 = (min_y / FOUNDATION_SIZE_M).floor() as i32;
-        let fx1 = ((max_x - 0.01) / FOUNDATION_SIZE_M).floor() as i32;
-        let fy1 = ((max_y - 0.01) / FOUNDATION_SIZE_M).floor() as i32;
-        for fx in fx0..=fx1 {
-            for fy in fy0..=fy1 {
-                bp.foundations.insert((fx, fy));
-            }
-        }
-    }
+    on_progress(OptimizerProgress {
+        fraction: 0.94,
+        stage: "Painting foundations & summary...".to_string(),
+        detail: format!("{} buildings", bp.buildings.len()),
+    });
+    paint_foundations_smart(&mut bp);
 
     let overlaps = bp.find_overlapping_ids();
     if !overlaps.is_empty() {
@@ -1940,12 +2128,65 @@ fn max_conduit_cap(item: ItemId, cfg: &OptimizerConfig) -> f32 {
     }
 }
 
+fn estimate_planar_machines(
+    item: ItemId,
+    rate: f32,
+    cfg: &OptimizerConfig,
+    depth: usize,
+) -> usize {
+    if depth > 14 {
+        return MAX_OPTIMIZER_MACHINES;
+    }
+    if item.is_raw_resource() {
+        if !cfg.include_miners {
+            return 0;
+        }
+        if let Ok((_, _, base_out, _)) = extractor_for_raw_resource(item, rate, cfg) {
+            let cap = max_conduit_cap(item, cfg);
+            let per = if cfg.use_overclock {
+                (base_out * 2.5).min(cap)
+            } else {
+                base_out.min(cap)
+            };
+            return (rate / per.max(0.01)).ceil().max(1.0) as usize;
+        }
+        return 1;
+    }
+    let Some(rec) = default_recipe_for_item(item, cfg.use_cast_screw) else {
+        return 1;
+    };
+    let per = if cfg.use_overclock {
+        rec.output.1 * 2.5
+    } else {
+        rec.output.1
+    };
+    let count = (rate / per.max(0.01)).ceil().max(1.0) as usize;
+    let scale = rate / rec.output.1;
+    let mut sub = count;
+    for &(in_item, in_base) in rec.inputs {
+        sub = sub.saturating_add(estimate_planar_machines(
+            in_item,
+            in_base * scale,
+            cfg,
+            depth + 1,
+        ));
+        if sub > MAX_OPTIMIZER_MACHINES {
+            return MAX_OPTIMIZER_MACHINES;
+        }
+    }
+    sub
+}
+
 fn build_planar_node(
     item: ItemId,
     rate: f32,
     cfg: &OptimizerConfig,
     shards: &mut PlanarShardBudget,
+    cancel: &AtomicBool,
+    depth: usize,
+    total_machines: &mut usize,
 ) -> Result<PlanarNode, String> {
+    check_cancel(cancel)?;
     if item.is_raw_resource() {
         if !cfg.include_miners {
             return Ok(PlanarNode::External { item, rate });
@@ -1961,6 +2202,13 @@ fn build_planar_node(
             cfg.use_overclock,
             &mut shards.miner_rem,
         );
+        *total_machines = total_machines.saturating_add(count);
+        if *total_machines > MAX_OPTIMIZER_MACHINES {
+            return Err(format!(
+                "This factory exceeds the safety limit of {} machines. Lower target rates, enable Overclocking, or use higher Miner/Belt tiers.",
+                MAX_OPTIMIZER_MACHINES
+            ));
+        }
         return Ok(PlanarNode::Stage {
             item,
             recipe,
@@ -1985,26 +2233,52 @@ fn build_planar_node(
     );
 
     if rec.inputs.len() >= 2 && count >= 2 {
-        let sum_clocks: f32 = clocks.iter().sum();
-        let mut columns = Vec::with_capacity(count);
-        for &clk in &clocks {
-            let col_rate = if sum_clocks > 0.01 && (cfg.underclock_symmetric || cfg.use_overclock) {
-                rate * (clk / sum_clocks)
-            } else {
-                rate / count as f32
-            };
-            columns.push(build_planar_single_machine_stage(
-                item, rec.id, rec.building, clk, col_rate, cfg, shards,
-            )?);
+        // Use 0-crossing ParallelColumns to guarantee 0 bridges whenever no-overlap mode is active
+        // (up to a generous 1,200-machine budget), while still falling back to shared multi-input
+        // manifold rows on truly gigantic late-game trees to prevent exponential OOM blowups.
+        let est_single = estimate_planar_machines(item, rate / count as f32, cfg, depth);
+        let est_parallel = est_single.saturating_mul(count);
+        let (max_depth, max_count, max_budget) = if !cfg.allow_belt_overlap {
+            (4, 32, MAX_PARALLEL_TREE_MACHINES_NO_OVERLAP)
+        } else {
+            (2, 6, MAX_PARALLEL_TREE_MACHINES_COMPACT)
+        };
+        let allow_parallel = depth <= max_depth
+            && count <= max_count
+            && total_machines.saturating_add(est_parallel) <= max_budget;
+
+        if allow_parallel {
+            let sum_clocks: f32 = clocks.iter().sum();
+            let mut columns = Vec::with_capacity(count);
+            for &clk in &clocks {
+                let col_rate =
+                    if sum_clocks > 0.01 && (cfg.underclock_symmetric || cfg.use_overclock) {
+                        rate * (clk / sum_clocks)
+                    } else {
+                        rate / count as f32
+                    };
+                columns.push(build_planar_single_machine_stage(
+                    item,
+                    rec.id,
+                    rec.building,
+                    clk,
+                    col_rate,
+                    cfg,
+                    shards,
+                    cancel,
+                    depth + 1,
+                    total_machines,
+                )?);
+            }
+            return Ok(PlanarNode::ParallelColumns {
+                item,
+                rate,
+                columns,
+            });
         }
-        return Ok(PlanarNode::ParallelColumns {
-            item,
-            rate,
-            columns,
-        });
     }
 
-    if rec.inputs.len() >= 2 {
+    if rec.inputs.len() >= 2 && count == 1 {
         return build_planar_single_machine_stage(
             item,
             rec.id,
@@ -2013,14 +2287,33 @@ fn build_planar_node(
             rate,
             cfg,
             shards,
+            cancel,
+            depth,
+            total_machines,
         );
     }
 
-    // 1-input stage: check if chunking avoids exceeding max_belt into the splitter bus
+    *total_machines = total_machines.saturating_add(count);
+    if *total_machines > MAX_OPTIMIZER_MACHINES {
+        return Err(format!(
+            "This factory exceeds the safety limit of {} machines. Lower target rates, enable Overclocking, or use higher Miner/Belt tiers.",
+            MAX_OPTIMIZER_MACHINES
+        ));
+    }
+
+    // 1-input stage OR shared multi-input manifold row (count >= 2)
     let scale = rate / rec.output.1;
     let mut children = Vec::with_capacity(rec.inputs.len());
     for &(in_item, in_base_rate) in rec.inputs {
-        children.push(build_planar_node(in_item, in_base_rate * scale, cfg, shards)?);
+        children.push(build_planar_node(
+            in_item,
+            in_base_rate * scale,
+            cfg,
+            shards,
+            cancel,
+            depth + 1,
+            total_machines,
+        )?);
     }
 
     Ok(PlanarNode::Stage {
@@ -2035,6 +2328,7 @@ fn build_planar_node(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_planar_single_machine_stage(
     item: ItemId,
     recipe: RecipeId,
@@ -2043,7 +2337,18 @@ fn build_planar_single_machine_stage(
     rate: f32,
     cfg: &OptimizerConfig,
     shards: &mut PlanarShardBudget,
+    cancel: &AtomicBool,
+    depth: usize,
+    total_machines: &mut usize,
 ) -> Result<PlanarNode, String> {
+    check_cancel(cancel)?;
+    *total_machines = total_machines.saturating_add(1);
+    if *total_machines > MAX_OPTIMIZER_MACHINES {
+        return Err(format!(
+            "This factory exceeds the safety limit of {} machines. Lower target rates, enable Overclocking, or use higher Miner/Belt tiers.",
+            MAX_OPTIMIZER_MACHINES
+        ));
+    }
     let rec = recipe_by_id(recipe);
     let scale = rate / rec.output.1;
     if rec.inputs.len() == 2 {
@@ -2052,14 +2357,51 @@ fn build_planar_single_machine_stage(
         let right_item = rec.inputs[1].0;
         let right_rate = rec.inputs[1].1 * scale;
 
-        let left = build_planar_node(left_item, left_rate, cfg, shards)?;
-        let right = build_planar_node(right_item, right_rate, cfg, shards)?;
-        return try_hoist_diamond(item, recipe, building, clock, rate, left, right, cfg, shards);
+        let left = build_planar_node(
+            left_item,
+            left_rate,
+            cfg,
+            shards,
+            cancel,
+            depth + 1,
+            total_machines,
+        )?;
+        let right = build_planar_node(
+            right_item,
+            right_rate,
+            cfg,
+            shards,
+            cancel,
+            depth + 1,
+            total_machines,
+        )?;
+        return try_hoist_diamond(
+            item,
+            recipe,
+            building,
+            clock,
+            rate,
+            left,
+            right,
+            cfg,
+            shards,
+            cancel,
+            depth,
+            total_machines,
+        );
     }
 
     let mut children = Vec::with_capacity(rec.inputs.len());
     for &(in_item, in_base_rate) in rec.inputs {
-        children.push(build_planar_node(in_item, in_base_rate * scale, cfg, shards)?);
+        children.push(build_planar_node(
+            in_item,
+            in_base_rate * scale,
+            cfg,
+            shards,
+            cancel,
+            depth + 1,
+            total_machines,
+        )?);
     }
     Ok(PlanarNode::Stage {
         item,
@@ -2228,6 +2570,9 @@ fn try_hoist_diamond(
     right: PlanarNode,
     cfg: &OptimizerConfig,
     shards: &mut PlanarShardBudget,
+    cancel: &AtomicBool,
+    depth: usize,
+    total_machines: &mut usize,
 ) -> Result<PlanarNode, String> {
     let left_chain = collect_single_trunk_items(&left);
     let right_chain = collect_single_trunk_items(&right);
@@ -2249,7 +2594,15 @@ fn try_hoist_diamond(
         let new_right = detach_item_as_open_input(right, feeder_item);
         refund_detached_shards(left_before, count_node_shards(&new_left), shards);
         refund_detached_shards(right_before, count_node_shards(&new_right), shards);
-        let feeder = build_planar_node(feeder_item, feeder_rate, cfg, shards)?;
+        let feeder = build_planar_node(
+            feeder_item,
+            feeder_rate,
+            cfg,
+            shards,
+            cancel,
+            depth + 1,
+            total_machines,
+        )?;
         return Ok(PlanarNode::HoistedDiamond {
             feeder: Box::new(feeder),
             feeder_item,
@@ -2280,6 +2633,8 @@ fn group_top_targets(
     top_nodes: Vec<(ItemId, f32, PlanarNode)>,
     cfg: &OptimizerConfig,
     shards: &mut PlanarShardBudget,
+    cancel: &AtomicBool,
+    total_machines: &mut usize,
 ) -> Result<Vec<TopPlanarGroup>, String> {
     let mut items: Vec<Option<(ItemId, f32, PlanarNode)>> =
         top_nodes.into_iter().map(Some).collect();
@@ -2328,7 +2683,15 @@ fn group_top_targets(
                 refund_detached_shards(before, count_node_shards(&detached), shards);
                 branches.push((b_item, b_rate, detached));
             }
-            let feeder = build_planar_node(feeder_item, feeder_rate, cfg, shards)?;
+            let feeder = build_planar_node(
+                feeder_item,
+                feeder_rate,
+                cfg,
+                shards,
+                cancel,
+                1,
+                total_machines,
+            )?;
             groups.push(TopPlanarGroup::SharedFeeder {
                 feeder,
                 feeder_item,
@@ -2378,7 +2741,7 @@ fn measure_node(node: &PlanarNode) -> (f32, f32) {
             } else if children.len() == 1 {
                 let (cw, ch) = measure_node(&children[0]);
                 (row_w.max(cw), ch + PLANAR_ROW_GAP + own_h)
-            } else if children.len() == 2 {
+            } else if children.len() == 2 && *count == 1 {
                 let (lw, lh) = measure_node(&children[0]);
                 let (rw, rh) = measure_node(&children[1]);
                 let half_mw = snap2_up(mw * 0.5);
@@ -2400,7 +2763,16 @@ fn measure_node(node: &PlanarNode) -> (f32, f32) {
                     max_h = max_h.max(ch);
                 }
                 let multi_gap_y = 14.0_f32;
-                (snap2_up(sum_w.max(mw)), max_h + multi_gap_y + own_h)
+                let multi_split_h = if *count >= 2 {
+                    children.len() as f32 * 6.0 + 2.0
+                } else {
+                    0.0
+                };
+                let full_own_h = snap2_up(multi_split_h + mh + merge_h);
+                (
+                    snap2_up(sum_w.max(row_w).max(mw)),
+                    max_h + multi_gap_y + full_own_h,
+                )
             }
         }
         PlanarNode::ParallelColumns { columns, .. } => {
@@ -2559,13 +2931,228 @@ fn place_planar_node(
                 child_out = Some(child_res.output);
                 top_y + ch + PLANAR_ROW_GAP + split_h
             } else {
-                // Multi-input single-machine Stage (2, 3, or 4 inputs, sorted left-to-right by port X)
+                // Multi-input Stage (2..=4 inputs): single machine OR shared manifold row (count >= 2)
                 let rec = recipe_by_id(*recipe);
                 let port_xs = input_port_local_xs(*building, rec.inputs);
                 let mut order: Vec<usize> = (0..children.len()).collect();
                 order.sort_by(|&a, &b| port_xs[a].total_cmp(&port_xs[b]));
-
                 let scale = rate / rec.output.1;
+
+                if *count >= 2 {
+                    // Place upstream children side-by-side above a shared multi-rail manifold row
+                    let sizes: Vec<(f32, f32)> = order
+                        .iter()
+                        .map(|&idx| measure_node(&children[idx]))
+                        .collect();
+                    let sum_w: f32 = sizes.iter().map(|s| s.0).sum::<f32>()
+                        + PLANAR_COL_GAP * (order.len().saturating_sub(1) as f32);
+                    let row_h = sizes.iter().map(|s| s.1).fold(0.0_f32, f32::max);
+                    let mut cur_cx = x0 + center_offset_2(alloc_w, snap2_up(sum_w));
+                    let mut placed_inputs = Vec::with_capacity(order.len());
+                    for (pos, &in_idx) in order.iter().enumerate() {
+                        let (cw, ch) = sizes[pos];
+                        let res = place_planar_node(
+                            &children[in_idx],
+                            cur_cx,
+                            top_y + (row_h - ch),
+                            cw,
+                            bp,
+                            pending_belts,
+                            warnings,
+                            cfg,
+                        );
+                        placed_inputs.push((in_idx, res));
+                        cur_cx += cw + PLANAR_COL_GAP;
+                    }
+
+                    let multi_split_h = children.len() as f32 * 6.0 + 2.0;
+                    let stage_m_top = top_y + row_h + 14.0 + multi_split_h;
+                    let row_x0 = x0 + center_offset_2(alloc_w, row_w);
+                    let my = stage_m_top + mh * 0.5;
+                    let m_bot = stage_m_top + mh;
+
+                    let mut machine_ids = Vec::with_capacity(*count);
+                    let mut machine_xs = Vec::with_capacity(*count);
+                    for i in 0..*count {
+                        let mx = snap2(row_x0 + (i as f32 + 0.5) * slot_w);
+                        let id = bp.alloc_id();
+                        bp.buildings.push(PlacedBuilding {
+                            id,
+                            kind: *building,
+                            x: mx,
+                            y: my,
+                            rotation: Rotation::Deg0,
+                            recipe: Some(*recipe),
+                            clock_pct: clocks[i],
+                            node_purity: *purity,
+                        });
+                        machine_ids.push(id);
+                        machine_xs.push(mx);
+                    }
+
+                    // One dedicated horizontal splitter/junction manifold rail per input
+                    for (rank, (in_idx, c_res)) in placed_inputs.into_iter().enumerate() {
+                        if matches!(children[in_idx], PlanarNode::External { .. }) {
+                            continue;
+                        }
+                        let (in_item, in_base) = rec.inputs[in_idx];
+                        let total_in_rate = in_base * scale;
+                        let per_m = total_in_rate / *count as f32;
+                        let in_lx = port_xs[in_idx];
+                        let spl_kind = splitter_kind_for(in_item);
+                        let spl_rot = if in_item.is_fluid() {
+                            Rotation::Deg0
+                        } else {
+                            Rotation::Deg270
+                        };
+                        let rail_y = stage_m_top - 4.0 - (rank as f32) * 6.0;
+
+                        let mut prev_split: Option<(u64, f32)> = None;
+                        let mut rail_entry: Option<PortRef> = None;
+                        for m_idx in 0..(*count - 1) {
+                            let sx = machine_xs[m_idx] + in_lx;
+                            let split_id = bp.alloc_id();
+                            bp.buildings.push(PlacedBuilding {
+                                id: split_id,
+                                kind: spl_kind,
+                                x: sx,
+                                y: rail_y,
+                                rotation: spl_rot,
+                                recipe: None,
+                                clock_pct: 100.0,
+                                node_purity: None,
+                            });
+                            if m_idx == 0 {
+                                rail_entry = Some(PortRef {
+                                    building_id: split_id,
+                                    anchor: PortAnchor::directed([sx - 2.0, rail_y], [-1.0, 0.0]),
+                                });
+                            }
+                            let t_per = if in_item.is_fluid() {
+                                BeltTier::Mk1
+                            } else {
+                                choose_belt_tier(per_m, cfg.max_belt, warnings, in_item)
+                            };
+                            pending_belts.push(PendingBelt {
+                                tier: t_per,
+                                start: PortRef {
+                                    building_id: split_id,
+                                    anchor: PortAnchor::directed([sx, rail_y + 2.0], [0.0, 1.0]),
+                                },
+                                end: PortRef {
+                                    building_id: machine_ids[m_idx],
+                                    anchor: PortAnchor::directed([sx, stage_m_top], [0.0, -1.0]),
+                                },
+                                rate_per_min: per_m,
+                                item: in_item,
+                                is_intra_group: true,
+                            });
+                            if let Some((ps_id, ps_x)) = prev_split {
+                                let rem = total_in_rate - per_m * m_idx as f32;
+                                let t_rem = if in_item.is_fluid() {
+                                    BeltTier::Mk1
+                                } else {
+                                    choose_belt_tier(rem, cfg.max_belt, warnings, in_item)
+                                };
+                                pending_belts.push(PendingBelt {
+                                    tier: t_rem,
+                                    start: PortRef {
+                                        building_id: ps_id,
+                                        anchor: PortAnchor::directed(
+                                            [ps_x + 2.0, rail_y],
+                                            [1.0, 0.0],
+                                        ),
+                                    },
+                                    end: PortRef {
+                                        building_id: split_id,
+                                        anchor: PortAnchor::directed(
+                                            [sx - 2.0, rail_y],
+                                            [-1.0, 0.0],
+                                        ),
+                                    },
+                                    rate_per_min: rem,
+                                    item: in_item,
+                                    is_intra_group: true,
+                                });
+                            }
+                            prev_split = Some((split_id, sx));
+                        }
+                        if let Some((last_sid, last_sx)) = prev_split {
+                            let last_mx = machine_xs[*count - 1] + in_lx;
+                            let t_per = if in_item.is_fluid() {
+                                BeltTier::Mk1
+                            } else {
+                                choose_belt_tier(per_m, cfg.max_belt, warnings, in_item)
+                            };
+                            pending_belts.push(PendingBelt {
+                                tier: t_per,
+                                start: PortRef {
+                                    building_id: last_sid,
+                                    anchor: PortAnchor::directed(
+                                        [last_sx + 2.0, rail_y],
+                                        [1.0, 0.0],
+                                    ),
+                                },
+                                end: PortRef {
+                                    building_id: machine_ids[*count - 1],
+                                    anchor: PortAnchor::directed(
+                                        [last_mx, stage_m_top],
+                                        [0.0, -1.0],
+                                    ),
+                                },
+                                rate_per_min: per_m,
+                                item: in_item,
+                                is_intra_group: true,
+                            });
+                        }
+                        if let Some(entry) = rail_entry {
+                            let t_tot = if in_item.is_fluid() {
+                                BeltTier::Mk1
+                            } else {
+                                choose_belt_tier(total_in_rate, cfg.max_belt, warnings, in_item)
+                            };
+                            pending_belts.push(PendingBelt {
+                                tier: t_tot,
+                                start: c_res.output,
+                                end: entry,
+                                rate_per_min: total_in_rate,
+                                item: in_item,
+                                is_intra_group: false,
+                            });
+                        }
+                    }
+
+                    let out_lx = output_port_local_x(*building, *item);
+                    let per_out = *rate / *count as f32;
+                    let m_ports: Vec<(f32, PortRef)> = machine_ids
+                        .iter()
+                        .zip(machine_xs.iter())
+                        .map(|(&mid, &mx)| {
+                            (
+                                per_out,
+                                PortRef {
+                                    building_id: mid,
+                                    anchor: PortAnchor::directed([mx + out_lx, m_bot], [0.0, 1.0]),
+                                },
+                            )
+                        })
+                        .collect();
+                    let output_port = merge_south_ports(
+                        &m_ports,
+                        m_bot + 6.0,
+                        *item,
+                        bp,
+                        pending_belts,
+                        warnings,
+                        cfg,
+                    );
+                    return PlacedSubtree {
+                        open_input: None,
+                        output: output_port,
+                    };
+                }
+
+                // Multi-input single-machine Stage (2, 3, or 4 inputs, sorted left-to-right by port X)
                 let (mx, stage_m_top, placed_inputs): (f32, f32, Vec<(usize, PlacedSubtree)>) =
                     if children.len() == 2 {
                         let i0 = order[0];
@@ -3548,7 +4135,15 @@ fn solve_planar_modular(
     valid_targets: &[(ItemId, f32)],
     demand: &BTreeMap<ItemId, f32>,
     raw_inputs: &BTreeMap<ItemId, f32>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(OptimizerProgress),
 ) -> Result<OptimizationResult, String> {
+    check_cancel(cancel)?;
+    on_progress(OptimizerProgress {
+        fraction: 0.12,
+        stage: "Planning factory hierarchy...".to_string(),
+        detail: format!("{} recipe stages", demand.len()),
+    });
     // 1. Pre-reserve shard budget for Extractors/Miners first (Phase 1) using each
     // resource's actual selected extractor (Miner Mk.1/Mk.2/Mk.3, Oil/Water/Well) and conduit cap.
     let mut shard_budget = if cfg.use_overclock {
@@ -3600,13 +4195,34 @@ fn solve_planar_modular(
         }
     };
 
+    let mut total_machines: usize = 0;
     let mut top_nodes: Vec<(ItemId, f32, PlanarNode)> = Vec::with_capacity(valid_targets.len());
     for &(item, rate) in valid_targets {
-        let node = build_planar_node(item, rate, cfg, &mut shard_budget)?;
+        let node = build_planar_node(
+            item,
+            rate,
+            cfg,
+            &mut shard_budget,
+            cancel,
+            0,
+            &mut total_machines,
+        )?;
         top_nodes.push((item, rate, node));
     }
 
-    let groups = group_top_targets(top_nodes, cfg, &mut shard_budget)?;
+    let groups = group_top_targets(
+        top_nodes,
+        cfg,
+        &mut shard_budget,
+        cancel,
+        &mut total_machines,
+    )?;
+    check_cancel(cancel)?;
+    on_progress(OptimizerProgress {
+        fraction: 0.25,
+        stage: "Placing buildings on foundation grid...".to_string(),
+        detail: format!("~{} machines", total_machines),
+    });
     let group_sizes: Vec<(f32, f32)> = groups.iter().map(measure_top_group).collect();
     let max_group_h = group_sizes.iter().map(|s| s.1).fold(0.0_f32, f32::max);
 
@@ -3816,7 +4432,19 @@ fn solve_planar_modular(
             .then_with(|| da.total_cmp(&db))
     });
 
-    for pb in pending_belts {
+    let total_conduits = pending_belts.len();
+    on_progress(OptimizerProgress {
+        fraction: 0.35,
+        stage: "Routing conveyors & pipes...".to_string(),
+        detail: format!(
+            "0 / {} conduits ({} buildings)",
+            total_conduits,
+            bp.buildings.len()
+        ),
+    });
+
+    for (ci, pb) in pending_belts.into_iter().enumerate() {
+        check_cancel(cancel)?;
         let existing_paths: Vec<&[[f32; 2]]> = bp
             .belts
             .iter()
@@ -3893,19 +4521,22 @@ fn solve_planar_modular(
                 item: Some(pb.item),
             });
         }
-    }
-
-    if let Some((min_x, min_y, max_x, max_y)) = bp.bounding_box_m() {
-        let fx0 = (min_x / FOUNDATION_SIZE_M).floor() as i32;
-        let fy0 = (min_y / FOUNDATION_SIZE_M).floor() as i32;
-        let fx1 = ((max_x - 0.01) / FOUNDATION_SIZE_M).floor() as i32;
-        let fy1 = ((max_y - 0.01) / FOUNDATION_SIZE_M).floor() as i32;
-        for fx in fx0..=fx1 {
-            for fy in fy0..=fy1 {
-                bp.foundations.insert((fx, fy));
-            }
+        if total_conduits > 0 && (ci % 4 == 0 || ci + 1 == total_conduits) {
+            let frac = 0.35 + 0.58 * ((ci + 1) as f32 / total_conduits as f32);
+            on_progress(OptimizerProgress {
+                fraction: frac,
+                stage: "Routing conveyors & pipes...".to_string(),
+                detail: format!("{} / {} conduits", ci + 1, total_conduits),
+            });
         }
     }
+
+    on_progress(OptimizerProgress {
+        fraction: 0.95,
+        stage: "Painting foundations & summary...".to_string(),
+        detail: format!("{} buildings", bp.buildings.len()),
+    });
+    paint_foundations_smart(&mut bp);
 
     let mut by_recipe: BTreeMap<(u8, String, String, BuildingKind), (RecipeId, BuildingKind, Vec<f32>)> =
         BTreeMap::new();
@@ -4724,5 +5355,97 @@ mod tests {
                 "{name}: expected {expected_bld:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_mega_factory_no_crash_and_progress_cancel() {
+        // 1. Huge late-game factory (AI Expansion Server 4/m + Supercomputer 8/m)
+        // Previously exploded exponentially & OOM-crashed!
+        let cfg = OptimizerConfig {
+            name: "Mega AI Expansion Server".to_string(),
+            targets: vec![
+                (ItemId::AIExpansionServer, 4.0),
+                (ItemId::Supercomputer, 8.0),
+            ],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Pure,
+            max_belt: BeltTier::Mk6,
+            max_pipe: PipeTier::Mk2,
+            underclock_symmetric: true,
+            use_overclock: true,
+            allow_belt_overlap: true,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut progress_updates = 0usize;
+        let res = solve_and_generate_with_progress(&cfg, &cancel, &mut |p| {
+            assert!((0.0..=1.0).contains(&p.fraction));
+            progress_updates += 1;
+        })
+        .expect("Mega AI Expansion Server should succeed without crashing");
+        assert!(progress_updates >= 3, "Should emit progress updates");
+        assert!(
+            res.blueprint.find_overlapping_ids().is_empty(),
+            "Mega factory should have no overlapping buildings"
+        );
+        assert!(
+            res.blueprint.buildings.len() < 4000,
+            "Shared multi-input manifolds should prevent exponential blowup (got {})",
+            res.blueprint.buildings.len()
+        );
+
+        // 2. Cooperative cancellation aborts immediately
+        let cancelled = AtomicBool::new(true);
+        let cancel_err = solve_and_generate_with_progress(&cfg, &cancelled, &mut |_| {})
+            .expect_err("Cancelled job must return Err");
+        assert!(cancel_err.to_ascii_lowercase().contains("cancelled"));
+
+        // 3. Absurdly massive target hits clean safety limit instead of OOMing
+        let absurd = OptimizerConfig {
+            name: "Absurd 1200 AI Servers".to_string(),
+            targets: vec![(ItemId::AIExpansionServer, 1200.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Impure,
+            max_belt: BeltTier::Mk1,
+            max_pipe: PipeTier::Mk1,
+            use_overclock: false,
+            ..Default::default()
+        };
+        let cap_err =
+            solve_and_generate(&absurd).expect_err("Absurd factory should fail cleanly at cap");
+        assert!(
+            cap_err.contains("limit") || cap_err.contains("machines"),
+            "Unexpected error message: {cap_err}"
+        );
+    }
+
+    #[test]
+    fn test_smart_plating_20_no_overlap_zero_bridges() {
+        // Exact user screenshot config: Smart Plating 20/m, Miner Mk.1, Max Belt Mk.1, no overlap
+        let cfg = OptimizerConfig {
+            name: "Optimal: 20 SmartPlt".to_string(),
+            targets: vec![(ItemId::SmartPlating, 20.0)],
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk1,
+            max_pipe: PipeTier::Mk1,
+            underclock_symmetric: true,
+            allow_belt_overlap: false,
+            use_overclock: false,
+            ..Default::default()
+        };
+        let res = solve_and_generate(&cfg).expect("Smart Plating 20/m no overlap");
+        assert_clean_layout(&res.blueprint, "Smart Plating 20/m No Overlap");
+        let crossings = find_conduit_crossings(&res.blueprint.belts, &res.blueprint.pipes);
+        let overlaps = find_conduit_collinear_overlaps(&res.blueprint.belts, &res.blueprint.pipes);
+        assert!(
+            crossings.is_empty(),
+            "Smart Plating 20/m with no-overlap should have 0 bridges, got {}",
+            crossings.len()
+        );
+        assert!(
+            overlaps.is_empty(),
+            "Smart Plating 20/m with no-overlap should have 0 stacked overlaps, got {}",
+            overlaps.len()
+        );
     }
 }

@@ -1,6 +1,6 @@
 use crate::blueprint::{
-    list_saved_blueprints, load_blueprint, save_blueprint, BeltSegment, Blueprint, PipeSegment,
-    PlacedBuilding, Rotation, WorldPort,
+    list_saved_blueprints, load_blueprint, save_blueprint, BeltSegment, Blueprint, BlueprintStats,
+    PipeSegment, PlacedBuilding, Rotation, WorldPort,
 };
 use crate::game_data::{
     default_recipe_for_item, recipe_by_id, recipes_for_building, BeltTier, BuildingKind,
@@ -8,7 +8,8 @@ use crate::game_data::{
 };
 use crate::icons::{IconCache, IconKey};
 use crate::optimizer::{
-    best_allowed_miner, preset_configs, solve_and_generate, OptimizationResult, OptimizerConfig,
+    best_allowed_miner, preset_configs, solve_and_generate, solve_and_generate_with_progress,
+    OptimizationResult, OptimizerConfig, OptimizerProgress,
 };
 use crate::router::{
     find_conduit_collinear_overlaps, find_conduit_crossings, route_conduit, slide_belt_segment,
@@ -21,8 +22,81 @@ use crate::updater::{
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Rounding, Sense, Stroke, Vec2,
 };
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+
+enum OptimizerJobEvent {
+    Progress(OptimizerProgress),
+    Done(Result<OptimizationResult, String>),
+}
+
+struct BlueprintAnalysisCache {
+    fingerprint: u64,
+    stats: BlueprintStats,
+    crossings: Vec<[f32; 2]>,
+    stacked_count: usize,
+    overlaps: HashSet<u64>,
+}
+
+fn blueprint_fingerprint(bp: &Blueprint) -> u64 {
+    let mut h = DefaultHasher::new();
+    bp.foundations.len().hash(&mut h);
+    bp.buildings.len().hash(&mut h);
+    bp.belts.len().hash(&mut h);
+    bp.pipes.len().hash(&mut h);
+    for b in &bp.buildings {
+        b.id.hash(&mut h);
+        b.kind.hash(&mut h);
+        b.x.to_bits().hash(&mut h);
+        b.y.to_bits().hash(&mut h);
+        b.rotation.hash(&mut h);
+        b.recipe.hash(&mut h);
+        b.clock_pct.to_bits().hash(&mut h);
+        b.node_purity.hash(&mut h);
+    }
+    for belt in &bp.belts {
+        belt.id.hash(&mut h);
+        belt.tier.hash(&mut h);
+        belt.points.len().hash(&mut h);
+        for p in &belt.points {
+            p[0].to_bits().hash(&mut h);
+            p[1].to_bits().hash(&mut h);
+        }
+    }
+    for pipe in &bp.pipes {
+        pipe.id.hash(&mut h);
+        pipe.tier.hash(&mut h);
+        pipe.points.len().hash(&mut h);
+        for p in &pipe.points {
+            p[0].to_bits().hash(&mut h);
+            p[1].to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+impl BlueprintAnalysisCache {
+    fn compute(bp: &Blueprint) -> Self {
+        let fingerprint = blueprint_fingerprint(bp);
+        let stats = bp.compute_stats();
+        let crossings = find_conduit_crossings(&bp.belts, &bp.pipes);
+        let stacked_count = find_conduit_collinear_overlaps(&bp.belts, &bp.pipes).len();
+        let overlaps = bp.find_overlapping_ids();
+        Self {
+            fingerprint,
+            stats,
+            crossings,
+            stacked_count,
+            overlaps,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolMode {
@@ -99,6 +173,12 @@ pub struct PlannerApp {
     item_picker_category: Option<ItemCategory>,
     item_picker_focus_search: bool,
     last_opt_result: Option<OptimizationResult>,
+    opt_job_rx: Option<Receiver<OptimizerJobEvent>>,
+    opt_job_cancel: Option<Arc<AtomicBool>>,
+    opt_job_progress: Option<OptimizerProgress>,
+
+    // Cached per-blueprint stats/crossings/overlaps (avoids O(N^2) work every frame)
+    bp_cache: BlueprintAnalysisCache,
 
     // Save/load & status bar
     status_msg: Option<(String, bool)>,
@@ -131,6 +211,7 @@ impl PlannerApp {
             .map(|r| r.blueprint.clone())
             .unwrap_or_else(Blueprint::new_starter);
 
+        let bp_cache = BlueprintAnalysisCache::compute(&blueprint);
         let update_rx = Some(spawn_update_check(cc.egui_ctx.clone()));
 
         Self {
@@ -165,6 +246,10 @@ impl PlannerApp {
             item_picker_category: None,
             item_picker_focus_search: false,
             last_opt_result: initial_opt,
+            opt_job_rx: None,
+            opt_job_cancel: None,
+            opt_job_progress: None,
+            bp_cache,
             status_msg: Some((
                 "Ready: starter Limestone -> Concrete blueprint loaded.".to_string(),
                 false,
@@ -386,35 +471,107 @@ impl PlannerApp {
         }
     }
 
-    fn run_optimizer(&mut self, cfg: OptimizerConfig) {
-        self.opt_config = cfg;
-        match solve_and_generate(&self.opt_config) {
-            Ok(res) => {
-                self.blueprint = res.blueprint.clone();
-                self.selection = None;
-                self.clear_belt_draft();
-                self.needs_center_on_first_frame = true;
-                let warn_count = res.warnings.len();
-                self.status_msg = Some((
-                    if warn_count == 0 {
-                        format!(
-                            "Factory '{}' generated ({:.1} MW, {} buildings).",
-                            self.blueprint.name,
-                            res.total_power_mw,
-                            self.blueprint.buildings.len()
-                        )
-                    } else {
-                        format!(
-                            "Factory '{}' generated with {} warning(s).",
-                            self.blueprint.name, warn_count
-                        )
-                    },
-                    false,
-                ));
-                self.last_opt_result = Some(res);
+    fn ensure_blueprint_cache(&mut self) {
+        let fp = blueprint_fingerprint(&self.blueprint);
+        if fp != self.bp_cache.fingerprint {
+            self.bp_cache = BlueprintAnalysisCache::compute(&self.blueprint);
+        }
+    }
+
+    fn start_optimizer_job(&mut self, cfg: OptimizerConfig, ctx: &egui::Context) {
+        if let Some(cancel) = &self.opt_job_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.opt_config = cfg.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel::<OptimizerJobEvent>();
+        let ctx_bg = ctx.clone();
+
+        self.opt_job_rx = Some(rx);
+        self.opt_job_cancel = Some(cancel);
+        self.opt_job_progress = Some(OptimizerProgress {
+            fraction: 0.02,
+            stage: "Starting factory optimizer...".to_string(),
+            detail: cfg.name.clone(),
+        });
+
+        let spawn_res = thread::Builder::new()
+            .name("factory-optimizer".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let res = solve_and_generate_with_progress(&cfg, &cancel_bg, &mut |prog| {
+                    let _ = tx.send(OptimizerJobEvent::Progress(prog));
+                    ctx_bg.request_repaint();
+                });
+                let _ = tx.send(OptimizerJobEvent::Done(res));
+                ctx_bg.request_repaint();
+            });
+
+        if let Err(e) = spawn_res {
+            self.opt_job_rx = None;
+            self.opt_job_cancel = None;
+            self.opt_job_progress = None;
+            self.status_msg = Some((format!("Could not start optimizer thread: {e}"), true));
+        }
+    }
+
+    fn cancel_optimizer_job(&mut self) {
+        if let Some(cancel) = &self.opt_job_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(p) = &mut self.opt_job_progress {
+            p.stage = "Cancelling...".to_string();
+        }
+    }
+
+    fn poll_optimizer_job(&mut self) {
+        let mut finished: Option<Result<OptimizationResult, String>> = None;
+        if let Some(rx) = &self.opt_job_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    OptimizerJobEvent::Progress(p) => {
+                        self.opt_job_progress = Some(p);
+                    }
+                    OptimizerJobEvent::Done(res) => {
+                        finished = Some(res);
+                    }
+                }
             }
-            Err(err) => {
-                self.status_msg = Some((err, true));
+        }
+        if let Some(res) = finished {
+            self.opt_job_rx = None;
+            self.opt_job_cancel = None;
+            self.opt_job_progress = None;
+            match res {
+                Ok(opt_res) => {
+                    self.blueprint = opt_res.blueprint.clone();
+                    self.selection = None;
+                    self.clear_belt_draft();
+                    self.needs_center_on_first_frame = true;
+                    let warn_count = opt_res.warnings.len();
+                    self.status_msg = Some((
+                        if warn_count == 0 {
+                            format!(
+                                "Factory '{}' generated ({:.1} MW, {} buildings).",
+                                self.blueprint.name,
+                                opt_res.total_power_mw,
+                                self.blueprint.buildings.len()
+                            )
+                        } else {
+                            format!(
+                                "Factory '{}' generated with {} warning(s).",
+                                self.blueprint.name, warn_count
+                            )
+                        },
+                        false,
+                    ));
+                    self.last_opt_result = Some(opt_res);
+                }
+                Err(err) => {
+                    let is_err = !err.to_ascii_lowercase().contains("cancelled");
+                    self.status_msg = Some((err, is_err));
+                }
             }
         }
     }
@@ -425,6 +582,8 @@ impl eframe::App for PlannerApp {
         self.icon_cache.poll(ctx);
         self.poll_update_result();
         self.poll_update_install(ctx);
+        self.poll_optimizer_job();
+        self.ensure_blueprint_cache();
         self.handle_shortcuts(ctx);
 
         // Top toolbar
@@ -788,6 +947,7 @@ impl eframe::App for PlannerApp {
                 self.handle_canvas_interaction(ctx, ui, rect, &response);
                 self.draw_canvas(&painter, rect, response.hover_pos());
                 self.ui_belt_legend_hud(ctx, rect);
+                self.ui_optimizer_progress_hud(ctx, rect);
             });
     }
 }
@@ -954,9 +1114,11 @@ impl PlannerApp {
             self.opt_config.max_power_shards,
             self.opt_config.allow_belt_overlap,
         );
+        let is_generating = self.opt_job_rx.is_some();
         for (label, cfg) in presets {
-            if ui.button(label).clicked() {
-                self.run_optimizer(cfg);
+            if ui.add_enabled(!is_generating, egui::Button::new(label)).clicked() {
+                let ctx = ui.ctx().clone();
+                self.start_optimizer_job(cfg, &ctx);
             }
         }
 
@@ -1222,15 +1384,20 @@ impl PlannerApp {
         );
 
         ui.add_space(6.0);
+        let is_generating = self.opt_job_rx.is_some();
         let gen_btn = egui::Button::new(
-            egui::RichText::new("Generate Optimal Factory")
-                .strong()
-                .color(Color32::from_rgb(20, 20, 20)),
+            egui::RichText::new(if is_generating {
+                "Generating Factory..."
+            } else {
+                "Generate Optimal Factory"
+            })
+            .strong()
+            .color(Color32::from_rgb(20, 20, 20)),
         )
         .fill(Color32::from_rgb(250, 149, 73))
         .min_size(Vec2::new(ui.available_width(), 34.0));
 
-        if ui.add(gen_btn).clicked() {
+        if ui.add_enabled(!is_generating, gen_btn).clicked() {
             let mut cfg = self.opt_config.clone();
             let title = cfg
                 .targets
@@ -1239,7 +1406,39 @@ impl PlannerApp {
                 .collect::<Vec<_>>()
                 .join(" + ");
             cfg.name = format!("Optimal: {title}");
-            self.run_optimizer(cfg);
+            let ctx = ui.ctx().clone();
+            self.start_optimizer_job(cfg, &ctx);
+        }
+
+        if let Some(prog) = self.opt_job_progress.clone() {
+            ui.add_space(6.0);
+            ui.add(
+                egui::ProgressBar::new(prog.fraction.clamp(0.0, 1.0))
+                    .show_percentage()
+                    .animate(true),
+            );
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(&prog.stage)
+                            .size(11.5)
+                            .strong()
+                            .color(Color32::from_rgb(125, 225, 255)),
+                    );
+                    if !prog.detail.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&prog.detail)
+                                .size(11.0)
+                                .color(Color32::from_rgb(165, 178, 198)),
+                        );
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Cancel").clicked() {
+                        self.cancel_optimizer_job();
+                    }
+                });
+            });
         }
 
         if let Some(res) = &self.last_opt_result {
@@ -1688,7 +1887,7 @@ impl PlannerApp {
 
         ui.separator();
         ui.label(egui::RichText::new("Factory Summary").strong());
-        let stats = self.blueprint.compute_stats();
+        let stats = &self.bp_cache.stats;
         ui.label(format!(
             "Foundations: {} ({} m2)",
             stats.foundation_count,
@@ -1702,10 +1901,8 @@ impl PlannerApp {
             "Power: {:.1} MW used / {:.1} MW gen.",
             stats.consumed_mw, stats.generated_mw
         ));
-        let crossings_count =
-            find_conduit_crossings(&self.blueprint.belts, &self.blueprint.pipes).len();
-        let stacked_count =
-            find_conduit_collinear_overlaps(&self.blueprint.belts, &self.blueprint.pipes).len();
+        let crossings_count = self.bp_cache.crossings.len();
+        let stacked_count = self.bp_cache.stacked_count;
         let route_col = if stacked_count == 0 {
             Color32::from_rgb(126, 214, 148)
         } else {
@@ -2421,17 +2618,43 @@ impl PlannerApp {
             painter.line_segment([a, b], grid_stroke);
         }
 
-        // 2. Existing belts & pipes + overhead bridge markers
+        // 2. Existing belts & pipes + overhead bridge markers (viewport-culled)
+        let view_min_x = top_left_w.x - 16.0;
+        let view_max_x = bot_right_w.x + 16.0;
+        let view_min_y = top_left_w.y - 16.0;
+        let view_max_y = bot_right_w.y + 16.0;
+        let path_visible = |pts: &[[f32; 2]]| -> bool {
+            pts.windows(2).any(|w| {
+                let x0 = w[0][0].min(w[1][0]);
+                let x1 = w[0][0].max(w[1][0]);
+                let y0 = w[0][1].min(w[1][1]);
+                let y1 = w[0][1].max(w[1][1]);
+                x1 >= view_min_x && x0 <= view_max_x && y1 >= view_min_y && y0 <= view_max_y
+            })
+        };
         for belt in &self.blueprint.belts {
+            if !path_visible(&belt.points) {
+                continue;
+            }
             let is_sel = self.selection == Some(Selection::Belt(belt.id));
             self.draw_belt(painter, rect, belt, is_sel);
         }
         for pipe in &self.blueprint.pipes {
+            if !path_visible(&pipe.points) {
+                continue;
+            }
             let is_sel = self.selection == Some(Selection::Pipe(pipe.id));
             self.draw_pipe(painter, rect, pipe, is_sel);
         }
 
-        for crossing in find_conduit_crossings(&self.blueprint.belts, &self.blueprint.pipes) {
+        for &crossing in &self.bp_cache.crossings {
+            if crossing[0] < view_min_x
+                || crossing[0] > view_max_x
+                || crossing[1] < view_min_y
+                || crossing[1] > view_max_y
+            {
+                continue;
+            }
             let sp = self.world_to_screen(rect, crossing[0], crossing[1]);
             painter.circle_filled(sp, 4.0, Color32::from_rgb(18, 22, 29));
             painter.circle_stroke(
@@ -2511,8 +2734,12 @@ impl PlannerApp {
         } else {
             None
         };
-        let overlaps = self.blueprint.find_overlapping_ids();
+        let overlaps = &self.bp_cache.overlaps;
         for b in &self.blueprint.buildings {
+            let (bx0, by0, bx1, by1) = b.bounds();
+            if bx1 < view_min_x || bx0 > view_max_x || by1 < view_min_y || by0 > view_max_y {
+                continue;
+            }
             let is_sel = self.selection == Some(Selection::Building(b.id));
             let is_bad = overlaps.contains(&b.id);
             let port_hl = hovered_port
@@ -2580,6 +2807,57 @@ impl PlannerApp {
                 }
             }
         }
+    }
+
+    fn ui_optimizer_progress_hud(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
+        let Some(prog) = self.opt_job_progress.clone() else {
+            return;
+        };
+        egui::Area::new(egui::Id::new("optimizer_progress_hud"))
+            .fixed_pos(Pos2::new(canvas_rect.center().x, canvas_rect.min.y + 16.0))
+            .pivot(Align2::CENTER_TOP)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(20, 26, 36, 240))
+                    .stroke(Stroke::new(1.4_f32, Color32::from_rgb(250, 149, 73)))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(300.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(&prog.stage)
+                                    .strong()
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(250, 195, 110)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Cancel").clicked() {
+                                        self.cancel_optimizer_job();
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::ProgressBar::new(prog.fraction.clamp(0.0, 1.0))
+                                .show_percentage()
+                                .animate(true),
+                        );
+                        if !prog.detail.is_empty() {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(&prog.detail)
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(175, 190, 212)),
+                            );
+                        }
+                    });
+            });
     }
 
     fn ui_belt_legend_hud(&mut self, ctx: &egui::Context, canvas_rect: Rect) {

@@ -446,6 +446,181 @@ pub fn route_belt_with_reservations(
     )
 }
 
+fn any_segment_clips_building_refs(
+    a: [f32; 2],
+    b: [f32; 2],
+    buildings: &[&PlacedBuilding],
+) -> bool {
+    buildings.iter().any(|bld| segment_clips_building(a, b, bld))
+}
+
+fn dir_allows_step(dir: Option<[f32; 2]>, from: [f32; 2], to: [f32; 2], is_end: bool) -> bool {
+    let Some(d) = dir else {
+        return true;
+    };
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.05 {
+        return true;
+    }
+    let u = [dx / len, dy / len];
+    let dot = u[0] * d[0] + u[1] * d[1];
+    if is_end {
+        dot < 0.7
+    } else {
+        dot > -0.7
+    }
+}
+
+/// Zero-allocation fast path: tests clean 1-bend (L) and 2-bend (Z) orthogonal paths
+/// that have zero building clips, zero conduit touches, and zero reserved-stub conflicts.
+#[allow(clippy::too_many_arguments)]
+fn try_fast_orthogonal_path(
+    start: PortAnchor,
+    end: PortAnchor,
+    start_stub: [f32; 2],
+    end_stub: [f32; 2],
+    buildings: &[PlacedBuilding],
+    existing_paths: &[&[[f32; 2]]],
+    reserved_cells: &HashSet<(i32, i32)>,
+    own_exempt: &HashSet<(i32, i32)>,
+) -> Option<Vec<[f32; 2]>> {
+    let min_x = start_stub[0].min(end_stub[0]) - 2.0;
+    let max_x = start_stub[0].max(end_stub[0]) + 2.0;
+    let min_y = start_stub[1].min(end_stub[1]) - 2.0;
+    let max_y = start_stub[1].max(end_stub[1]) + 2.0;
+    let local_blds: Vec<&PlacedBuilding> = buildings
+        .iter()
+        .filter(|b| {
+            let (bx0, by0, bx1, by1) = b.bounds();
+            bx1 >= min_x && bx0 <= max_x && by1 >= min_y && by0 <= max_y
+        })
+        .collect();
+    let local_paths: Vec<&[[f32; 2]]> = existing_paths
+        .iter()
+        .copied()
+        .filter(|path| {
+            path.windows(2).any(|w| {
+                let px0 = w[0][0].min(w[1][0]);
+                let px1 = w[0][0].max(w[1][0]);
+                let py0 = w[0][1].min(w[1][1]);
+                let py1 = w[0][1].max(w[1][1]);
+                px1 >= min_x && px0 <= max_x && py1 >= min_y && py0 <= max_y
+            })
+        })
+        .collect();
+
+    let sx = start_stub[0].round();
+    let sy = start_stub[1].round();
+    let gx = end_stub[0].round();
+    let gy = end_stub[1].round();
+    let mid_y = ((sy + gy) * 0.5).round();
+    let mid_x = ((sx + gx) * 0.5).round();
+
+    let candidates: [Vec<[f32; 2]>; 4] = [
+        vec![[sx, sy], [sx, gy], [gx, gy]],
+        vec![[sx, sy], [gx, sy], [gx, gy]],
+        vec![[sx, sy], [sx, mid_y], [gx, mid_y], [gx, gy]],
+        vec![[sx, sy], [mid_x, sy], [mid_x, gy], [gx, gy]],
+    ];
+
+    for cand in candidates {
+        let mut pts = Vec::with_capacity(cand.len() + 2);
+        pts.push(start.pos);
+        if (start.pos[0] - start_stub[0]).abs() > 0.05 || (start.pos[1] - start_stub[1]).abs() > 0.05
+        {
+            pts.push(start_stub);
+        }
+        pts.extend(cand);
+        if (end_stub[0] - end.pos[0]).abs() > 0.05 || (end_stub[1] - end.pos[1]).abs() > 0.05 {
+            pts.push(end_stub);
+        }
+        pts.push(end.pos);
+        let simp = simplify_orthogonal_path(pts);
+        if simp.len() < 2 {
+            continue;
+        }
+        if !dir_allows_step(start.dir, simp[0], simp[1], false) {
+            continue;
+        }
+        let n = simp.len();
+        if !dir_allows_step(end.dir, simp[n - 2], simp[n - 1], true) {
+            continue;
+        }
+        let mut ok = true;
+        for win in simp.windows(2) {
+            let a = win[0];
+            let b = win[1];
+            if (a[0] - b[0]).abs() > 0.1 && (a[1] - b[1]).abs() > 0.1 {
+                ok = false;
+                break;
+            }
+            if any_segment_clips_building_refs(a, b, &local_blds)
+                || segment_touches_existing_paths(a, b, &local_paths)
+                || segment_touches_reserved(a, b, reserved_cells, own_exempt)
+            {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(simp);
+        }
+    }
+    None
+}
+
+const MAX_GRID_CELLS: usize = 200_000;
+
+#[allow(clippy::too_many_arguments)]
+fn run_windowed_route(
+    bounds: [i32; 4],
+    sx: i32,
+    sy: i32,
+    gx: i32,
+    gy: i32,
+    start_dir_idx: u8,
+    buildings: &[PlacedBuilding],
+    existing_paths: &[&[[f32; 2]]],
+    reserved_cells: &HashSet<(i32, i32)>,
+    own_exempt: &HashSet<(i32, i32)>,
+    strict_no_overlap: bool,
+    high_crossing_penalty: bool,
+) -> Option<Vec<[f32; 2]>> {
+    let bmin_x = bounds[0] as f32 - 4.0;
+    let bmax_x = bounds[1] as f32 + 4.0;
+    let bmin_y = bounds[2] as f32 - 4.0;
+    let bmax_y = bounds[3] as f32 + 4.0;
+
+    let local_buildings: Vec<&PlacedBuilding> = buildings
+        .iter()
+        .filter(|b| {
+            let (bx0, by0, bx1, by1) = b.bounds();
+            bx1 >= bmin_x && bx0 <= bmax_x && by1 >= bmin_y && by0 <= bmax_y
+        })
+        .collect();
+
+    let grid = FlatGrid::new(
+        bounds,
+        &local_buildings,
+        existing_paths,
+        reserved_cells,
+        own_exempt,
+    );
+    run_astar(
+        &grid,
+        sx,
+        sy,
+        gx,
+        gy,
+        start_dir_idx,
+        &local_buildings,
+        strict_no_overlap,
+        high_crossing_penalty,
+    )
+}
+
 /// Routes an orthogonal belt or pipe between `start` and `end`, avoiding machine clipping,
 /// preserving reserved port stubs, and enforcing >= 1m straight stubs at ports.
 /// When `allow_overlap` is false, avoids crossing or overlapping existing conduits
@@ -499,38 +674,149 @@ pub fn route_conduit_with_reservations(
         }
     }
 
-    let mut min_x = sx.min(gx);
-    let mut max_x = sx.max(gx);
-    let mut min_y = sy.min(gy);
-    let mut max_y = sy.max(gy);
-    for b in buildings {
-        let (bx0, by0, bx1, by1) = b.bounds();
-        min_x = min_x.min(bx0.floor() as i32);
-        max_x = max_x.max(bx1.ceil() as i32);
-        min_y = min_y.min(by0.floor() as i32);
-        max_y = max_y.max(by1.ceil() as i32);
-    }
-    if !allow_overlap {
-        for path in existing_paths {
-            for p in *path {
-                min_x = min_x.min(p[0].floor() as i32);
-                max_x = max_x.max(p[0].ceil() as i32);
-                min_y = min_y.min(p[1].floor() as i32);
-                max_y = max_y.max(p[1].ceil() as i32);
-            }
-        }
+    if let Some(fast) = try_fast_orthogonal_path(
+        start,
+        end,
+        start_stub,
+        end_stub,
+        buildings,
+        existing_paths,
+        reserved_cells,
+        &own_exempt,
+    ) {
+        return fast;
     }
 
-    let pad = if allow_overlap { 14 } else { 36 };
-    let bounds = [min_x - pad, max_x + pad, min_y - pad, max_y + pad];
-    let grid = FlatGrid::new(bounds, buildings, existing_paths, reserved_cells, &own_exempt);
     let start_dir_idx = start.dir.and_then(dir_to_idx).unwrap_or(4);
 
+    let local_pad = if allow_overlap { 20 } else { 44 };
+    let local_bounds = [
+        sx.min(gx) - local_pad,
+        sx.max(gx) + local_pad,
+        sy.min(gy) - local_pad,
+        sy.max(gy) + local_pad,
+    ];
+
+    let full_bounds = || {
+        let mut min_x = sx.min(gx);
+        let mut max_x = sx.max(gx);
+        let mut min_y = sy.min(gy);
+        let mut max_y = sy.max(gy);
+        for b in buildings {
+            let (bx0, by0, bx1, by1) = b.bounds();
+            min_x = min_x.min(bx0.floor() as i32);
+            max_x = max_x.max(bx1.ceil() as i32);
+            min_y = min_y.min(by0.floor() as i32);
+            max_y = max_y.max(by1.ceil() as i32);
+        }
+        if !allow_overlap {
+            for path in existing_paths {
+                for p in *path {
+                    min_x = min_x.min(p[0].floor() as i32);
+                    max_x = max_x.max(p[0].ceil() as i32);
+                    min_y = min_y.min(p[1].floor() as i32);
+                    max_y = max_y.max(p[1].ceil() as i32);
+                }
+            }
+        }
+        let pad = if allow_overlap { 14 } else { 36 };
+        [min_x - pad, max_x + pad, min_y - pad, max_y + pad]
+    };
+
     let grid_path = if allow_overlap {
-        run_astar(&grid, sx, sy, gx, gy, start_dir_idx, buildings, false, false)
+        run_windowed_route(
+            local_bounds,
+            sx,
+            sy,
+            gx,
+            gy,
+            start_dir_idx,
+            buildings,
+            existing_paths,
+            reserved_cells,
+            &own_exempt,
+            false,
+            false,
+        )
+        .or_else(|| {
+            run_windowed_route(
+                full_bounds(),
+                sx,
+                sy,
+                gx,
+                gy,
+                start_dir_idx,
+                buildings,
+                existing_paths,
+                reserved_cells,
+                &own_exempt,
+                false,
+                false,
+            )
+        })
     } else {
-        run_astar(&grid, sx, sy, gx, gy, start_dir_idx, buildings, true, true).or_else(|| {
-            run_astar(&grid, sx, sy, gx, gy, start_dir_idx, buildings, false, true)
+        run_windowed_route(
+            local_bounds,
+            sx,
+            sy,
+            gx,
+            gy,
+            start_dir_idx,
+            buildings,
+            existing_paths,
+            reserved_cells,
+            &own_exempt,
+            true,
+            true,
+        )
+        .or_else(|| {
+            let fb = full_bounds();
+            run_windowed_route(
+                fb,
+                sx,
+                sy,
+                gx,
+                gy,
+                start_dir_idx,
+                buildings,
+                existing_paths,
+                reserved_cells,
+                &own_exempt,
+                true,
+                true,
+            )
+            .or_else(|| {
+                run_windowed_route(
+                    local_bounds,
+                    sx,
+                    sy,
+                    gx,
+                    gy,
+                    start_dir_idx,
+                    buildings,
+                    existing_paths,
+                    reserved_cells,
+                    &own_exempt,
+                    false,
+                    true,
+                )
+            })
+            .or_else(|| {
+                run_windowed_route(
+                    fb,
+                    sx,
+                    sy,
+                    gx,
+                    gy,
+                    start_dir_idx,
+                    buildings,
+                    existing_paths,
+                    reserved_cells,
+                    &own_exempt,
+                    false,
+                    true,
+                )
+            })
         })
     };
 
@@ -569,6 +855,7 @@ pub fn route_conduit_with_reservations(
 struct FlatGrid {
     min_x: i32,
     min_y: i32,
+    step: i32,
     width: usize,
     height: usize,
     /// Bit 1 = inside building, Bit 2 = reserved other port stub, Bit 4 = near building wall
@@ -580,17 +867,55 @@ struct FlatGrid {
 impl FlatGrid {
     fn new(
         bounds: [i32; 4],
-        buildings: &[PlacedBuilding],
+        buildings: &[&PlacedBuilding],
         existing_paths: &[&[[f32; 2]]],
         reserved_cells: &HashSet<(i32, i32)>,
         own_exempt: &HashSet<(i32, i32)>,
     ) -> Self {
         let [min_x, max_x, min_y, max_y] = bounds;
-        let width = (max_x - min_x + 1) as usize;
-        let height = (max_y - min_y + 1) as usize;
+        let span_x = (max_x - min_x).max(1) as u64 + 1;
+        let span_y = (max_y - min_y).max(1) as u64 + 1;
+        let raw_cells = span_x.saturating_mul(span_y);
+        let mut step = 1_i32;
+        if raw_cells > MAX_GRID_CELLS as u64 {
+            let ratio = (raw_cells as f64 / MAX_GRID_CELLS as f64).sqrt().ceil() as i32;
+            step = ratio.max(2);
+        }
+
+        let width = ((max_x - min_x).max(0) / step) as usize + 2;
+        let height = ((max_y - min_y).max(0) / step) as usize + 2;
         let len = width * height;
         let mut cell_flags = vec![0u8; len];
         let mut belt_occ = vec![0u8; len];
+
+        let world_to_gx_lo = |wx: i32| -> usize {
+            if wx <= min_x {
+                0
+            } else {
+                (((wx - min_x) / step) as usize).min(width - 1)
+            }
+        };
+        let world_to_gx_hi = |wx: i32| -> usize {
+            if wx < min_x {
+                0
+            } else {
+                (((wx - min_x + step - 1) / step) as usize).min(width - 1)
+            }
+        };
+        let world_to_gy_lo = |wy: i32| -> usize {
+            if wy <= min_y {
+                0
+            } else {
+                (((wy - min_y) / step) as usize).min(height - 1)
+            }
+        };
+        let world_to_gy_hi = |wy: i32| -> usize {
+            if wy < min_y {
+                0
+            } else {
+                (((wy - min_y + step - 1) / step) as usize).min(height - 1)
+            }
+        };
 
         for b in buildings {
             let (bx0, by0, bx1, by1) = b.bounds();
@@ -598,21 +923,40 @@ impl FlatGrid {
             let ix1 = (bx1 + 0.05).floor() as i32;
             let iy0 = (by0 - 0.05).ceil() as i32;
             let iy1 = (by1 + 0.05).floor() as i32;
-            for y in iy0.max(min_y)..=iy1.min(max_y) {
-                for x in ix0.max(min_x)..=ix1.min(max_x) {
-                    let idx = (y - min_y) as usize * width + (x - min_x) as usize;
-                    cell_flags[idx] |= 1;
+            if ix1 >= min_x && ix0 <= max_x && iy1 >= min_y && iy0 <= max_y {
+                if step == 1 {
+                    for y in iy0.max(min_y)..=iy1.min(max_y) {
+                        for x in ix0.max(min_x)..=ix1.min(max_x) {
+                            let idx = (y - min_y) as usize * width + (x - min_x) as usize;
+                            cell_flags[idx] |= 1;
+                        }
+                    }
+                } else {
+                    for gy in world_to_gy_lo(iy0)..=world_to_gy_hi(iy1) {
+                        let wy = min_y + gy as i32 * step;
+                        if wy < iy0 || wy > iy1 {
+                            continue;
+                        }
+                        for gx in world_to_gx_lo(ix0)..=world_to_gx_hi(ix1) {
+                            let wx = min_x + gx as i32 * step;
+                            if wx >= ix0 && wx <= ix1 {
+                                cell_flags[gy * width + gx] |= 1;
+                            }
+                        }
+                    }
                 }
             }
 
-            let wx0 = (bx0 - 0.9).ceil() as i32;
-            let wx1 = (bx1 + 0.9).floor() as i32;
-            let wy0 = (by0 - 0.9).ceil() as i32;
-            let wy1 = (by1 + 0.9).floor() as i32;
-            for y in wy0.max(min_y)..=wy1.min(max_y) {
-                for x in wx0.max(min_x)..=wx1.min(max_x) {
-                    let idx = (y - min_y) as usize * width + (x - min_x) as usize;
-                    cell_flags[idx] |= 4;
+            let wall_pad = if step == 1 { 0.9 } else { step as f32 + 0.5 };
+            let wx0 = (bx0 - wall_pad).ceil() as i32;
+            let wx1 = (bx1 + wall_pad).floor() as i32;
+            let wy0 = (by0 - wall_pad).ceil() as i32;
+            let wy1 = (by1 + wall_pad).floor() as i32;
+            if wx1 >= min_x && wx0 <= max_x && wy1 >= min_y && wy0 <= max_y {
+                for gy in world_to_gy_lo(wy0)..=world_to_gy_hi(wy1) {
+                    for gx in world_to_gx_lo(wx0)..=world_to_gx_hi(wx1) {
+                        cell_flags[gy * width + gx] |= 4;
+                    }
                 }
             }
         }
@@ -622,8 +966,11 @@ impl FlatGrid {
                 continue;
             }
             if rx >= min_x && rx <= max_x && ry >= min_y && ry <= max_y {
-                let idx = (ry - min_y) as usize * width + (rx - min_x) as usize;
-                cell_flags[idx] |= 2;
+                let gx = ((rx - min_x) / step) as usize;
+                let gy = ((ry - min_y) / step) as usize;
+                if gx < width && gy < height {
+                    cell_flags[gy * width + gx] |= 2;
+                }
             }
         }
 
@@ -638,22 +985,34 @@ impl FlatGrid {
                     if y < min_y || y > max_y {
                         continue;
                     }
-                    let x0 = (a[0].min(b[0]).round() as i32).max(min_x);
-                    let x1 = (a[0].max(b[0]).round() as i32).min(max_x);
-                    for x in x0..=x1 {
-                        let idx = (y - min_y) as usize * width + (x - min_x) as usize;
-                        belt_occ[idx] |= 1;
+                    let x0 = a[0].min(b[0]).round() as i32;
+                    let x1 = a[0].max(b[0]).round() as i32;
+                    if x1 < min_x || x0 > max_x {
+                        continue;
+                    }
+                    let gy = ((y - min_y) / step) as usize;
+                    if gy >= height {
+                        continue;
+                    }
+                    for gx in world_to_gx_lo(x0.max(min_x))..=world_to_gx_hi(x1.min(max_x)) {
+                        belt_occ[gy * width + gx] |= 1;
                     }
                 } else if vert {
                     let x = a[0].round() as i32;
                     if x < min_x || x > max_x {
                         continue;
                     }
-                    let y0 = (a[1].min(b[1]).round() as i32).max(min_y);
-                    let y1 = (a[1].max(b[1]).round() as i32).min(max_y);
-                    for y in y0..=y1 {
-                        let idx = (y - min_y) as usize * width + (x - min_x) as usize;
-                        belt_occ[idx] |= 2;
+                    let y0 = a[1].min(b[1]).round() as i32;
+                    let y1 = a[1].max(b[1]).round() as i32;
+                    if y1 < min_y || y0 > max_y {
+                        continue;
+                    }
+                    let gx = ((x - min_x) / step) as usize;
+                    if gx >= width {
+                        continue;
+                    }
+                    for gy in world_to_gy_lo(y0.max(min_y))..=world_to_gy_hi(y1.min(max_y)) {
+                        belt_occ[gy * width + gx] |= 2;
                     }
                 }
             }
@@ -662,6 +1021,7 @@ impl FlatGrid {
         Self {
             min_x,
             min_y,
+            step,
             width,
             height,
             cell_flags,
@@ -670,18 +1030,26 @@ impl FlatGrid {
     }
 
     #[inline]
-    fn cell_idx(&self, x: i32, y: i32) -> Option<usize> {
+    fn world_to_grid(&self, x: i32, y: i32) -> Option<(usize, usize)> {
         let lx = x - self.min_x;
         let ly = y - self.min_y;
         if lx < 0 || ly < 0 {
             return None;
         }
-        let ux = lx as usize;
-        let uy = ly as usize;
+        let ux = ((lx + self.step / 2) / self.step) as usize;
+        let uy = ((ly + self.step / 2) / self.step) as usize;
         if ux >= self.width || uy >= self.height {
             return None;
         }
-        Some(uy * self.width + ux)
+        Some((ux, uy))
+    }
+
+    #[inline]
+    fn grid_to_world(&self, gx: usize, gy: usize) -> (i32, i32) {
+        (
+            self.min_x + gx as i32 * self.step,
+            self.min_y + gy as i32 * self.step,
+        )
     }
 }
 
@@ -693,17 +1061,20 @@ fn run_astar(
     gx: i32,
     gy: i32,
     start_dir_idx: u8,
-    buildings: &[PlacedBuilding],
+    buildings: &[&PlacedBuilding],
     strict_no_overlap: bool,
     high_crossing_penalty: bool,
 ) -> Option<Vec<[f32; 2]>> {
-    let total_states = grid.width * grid.height * 5;
+    let total_states = grid.width.checked_mul(grid.height)?.checked_mul(5)?;
+    if total_states > MAX_GRID_CELLS * 8 {
+        return None;
+    }
     let mut dist = vec![i32::MAX; total_states];
     let mut parent = vec![u32::MAX; total_states];
 
-    let Some(s_cell) = grid.cell_idx(sx, sy) else {
-        return None;
-    };
+    let (sgx, sgy) = grid.world_to_grid(sx, sy)?;
+    let (ggx, ggy) = grid.world_to_grid(gx, gy)?;
+    let s_cell = sgy * grid.width + sgx;
     let s_state = s_cell * 5 + (start_dir_idx as usize);
     dist[s_state] = 0;
 
@@ -713,12 +1084,12 @@ fn run_astar(
         10
     };
     let mut open = BinaryHeap::new();
-    let h0 = ((sx - gx).abs() + (sy - gy).abs()) * h_weight;
+    let h0 = ((sgx as i32 - ggx as i32).abs() + (sgy as i32 - ggy as i32).abs()) * h_weight;
     open.push(AStarNode {
         f: h0,
         g: 0,
-        x: sx,
-        y: sy,
+        x: sgx as i32,
+        y: sgy as i32,
         dir: start_dir_idx,
     });
 
@@ -731,35 +1102,44 @@ fn run_astar(
 
     let mut goal_state: Option<usize> = None;
     let mut iterations = 0usize;
+    let max_iterations = if strict_no_overlap { 180_000 } else { 120_000 };
 
     while let Some(cur) = open.pop() {
         iterations += 1;
-        if iterations > 300_000 {
+        if iterations > max_iterations {
             break;
         }
-        let Some(cur_cell) = grid.cell_idx(cur.x, cur.y) else {
-            continue;
-        };
+        let cur_gx = cur.x as usize;
+        let cur_gy = cur.y as usize;
+        let cur_cell = cur_gy * grid.width + cur_gx;
         let cur_state = cur_cell * 5 + (cur.dir as usize);
         if cur.g > dist[cur_state] {
             continue;
         }
-        if cur.x == gx && cur.y == gy {
+        if cur_gx == ggx && cur_gy == ggy {
             goal_state = Some(cur_state);
             break;
         }
+        let (cur_wx, cur_wy) = grid.grid_to_world(cur_gx, cur_gy);
 
         for (dx, dy, ndir) in DIRS {
             if cur.dir < 4 && ((cur.dir + 2) % 4) == ndir {
                 continue;
             }
-            let nx = cur.x + dx;
-            let ny = cur.y + dy;
-            let Some(ncell) = grid.cell_idx(nx, ny) else {
+            let ngx_i = cur.x + dx;
+            let ngy_i = cur.y + dy;
+            if ngx_i < 0
+                || ngy_i < 0
+                || ngx_i as usize >= grid.width
+                || ngy_i as usize >= grid.height
+            {
                 continue;
-            };
+            }
+            let ngx = ngx_i as usize;
+            let ngy = ngy_i as usize;
+            let ncell = ngy * grid.width + ngx;
 
-            let is_goal = nx == gx && ny == gy;
+            let is_goal = ngx == ggx && ngy == ggy;
             let flags = grid.cell_flags[ncell];
             if !is_goal && (flags & 1) != 0 {
                 continue;
@@ -767,14 +1147,15 @@ fn run_astar(
             if !is_goal && (flags & 2) != 0 {
                 continue;
             }
-            if (flags & 4) != 0
-                && any_segment_clips_buildings(
-                    [cur.x as f32, cur.y as f32],
-                    [nx as f32, ny as f32],
+            if (flags & 4) != 0 {
+                let (nwx, nwy) = grid.grid_to_world(ngx, ngy);
+                if any_segment_clips_building_refs(
+                    [cur_wx as f32, cur_wy as f32],
+                    [nwx as f32, nwy as f32],
                     buildings,
-                )
-            {
-                continue;
+                ) {
+                    continue;
+                }
             }
 
             let occ = grid.belt_occ[ncell];
@@ -820,12 +1201,12 @@ fn run_astar(
             if ng < dist[nstate] {
                 dist[nstate] = ng;
                 parent[nstate] = cur_state as u32;
-                let h = ((nx - gx).abs() + (ny - gy).abs()) * h_weight;
+                let h = ((ngx_i - ggx as i32).abs() + (ngy_i - ggy as i32).abs()) * h_weight;
                 open.push(AStarNode {
                     f: ng + h,
                     g: ng,
-                    x: nx,
-                    y: ny,
+                    x: ngx_i,
+                    y: ngy_i,
                     dir: ndir,
                 });
             }
@@ -836,9 +1217,10 @@ fn run_astar(
     let mut grid_path = Vec::new();
     loop {
         let cell = state / 5;
-        let lx = (cell % grid.width) as i32;
-        let ly = (cell / grid.width) as i32;
-        grid_path.push([(grid.min_x + lx) as f32, (grid.min_y + ly) as f32]);
+        let lx = cell % grid.width;
+        let ly = cell / grid.width;
+        let (wx, wy) = grid.grid_to_world(lx, ly);
+        grid_path.push([wx as f32, wy as f32]);
         let p = parent[state];
         if p == u32::MAX {
             break;
@@ -1244,5 +1626,50 @@ mod tests {
             "Splitting should insert editable bends: {:?}",
             split
         );
+    }
+
+    #[test]
+    fn test_router_giant_span_does_not_oom() {
+        // Simulate a massive 10,000m x 2,000m blueprint with a central obstacle
+        let buildings = vec![
+            PlacedBuilding {
+                id: 1,
+                kind: BuildingKind::Constructor,
+                x: 0.0,
+                y: 0.0,
+                rotation: Rotation::Deg0,
+                recipe: None,
+                clock_pct: 100.0,
+                node_purity: None,
+            },
+            PlacedBuilding {
+                id: 2,
+                kind: BuildingKind::Constructor,
+                x: 10_000.0,
+                y: 2_000.0,
+                rotation: Rotation::Deg0,
+                recipe: None,
+                clock_pct: 100.0,
+                node_purity: None,
+            },
+            PlacedBuilding {
+                id: 3,
+                kind: BuildingKind::Assembler,
+                x: 5_000.0,
+                y: 1_000.0,
+                rotation: Rotation::Deg0,
+                recipe: None,
+                clock_pct: 100.0,
+                node_purity: None,
+            },
+        ];
+        let start = PortAnchor::directed([0.0, 5.0], [0.0, 1.0]);
+        let end = PortAnchor::directed([10_000.0, 1_995.0], [0.0, -1.0]);
+        let pts = route_conduit(start, end, &buildings, &[], false);
+        assert!(pts.len() >= 2);
+        assert_orthogonal(&pts);
+        for win in pts.windows(2) {
+            assert!(!any_segment_clips_buildings(win[0], win[1], &buildings));
+        }
     }
 }

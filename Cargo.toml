@@ -1,6 +1,6 @@
 [package]
 name = "satisfactory-planner"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 description = "Ultralight Rust CAD blueprint planner and factory auto-optimizer for Satisfactory on an 8x8m foundation grid"
 
