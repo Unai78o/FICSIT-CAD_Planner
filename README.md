@@ -19,7 +19,7 @@ An ultralight desktop CAD blueprint planner and factory auto-optimizer built in 
   - Automatically computes machine counts, clock percentages, splitters/mergers/junctions, foundations, belts, pipes, and generates a clean layout.
 - **Inspector, Material Consumption, Net Balance & Total BOM** in real time.
 - **Portable JSON Blueprints** saved in `blueprints/` next to the executable.
-- **Built-in Update Checker**: Checks GitHub Releases in the background on startup and displays a popup when a newer portable release is available.
+- **Built-in 1-Click Auto-Updater**: Checks GitHub Releases on startup and offers an **Update & Restart** button that downloads, verifies, atomically swaps the executable, and restarts automatically while preserving `blueprints/` and `icons/`.
 
 ## Keyboard Shortcuts
 - `V`: Select / Move buildings / Edit belts & pipes

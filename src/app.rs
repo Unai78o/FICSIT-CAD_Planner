@@ -15,7 +15,8 @@ use crate::router::{
     split_belt_segment, PortAnchor,
 };
 use crate::updater::{
-    spawn_update_check, UpdateCheckResult, UpdateInfo, CURRENT_VERSION,
+    cleanup_old_update_artifacts, spawn_self_update, spawn_update_check, UpdateCheckResult,
+    UpdateInfo, UpdateInstallEvent, CURRENT_VERSION,
 };
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Rounding, Sense, Stroke, Vec2,
@@ -105,12 +106,15 @@ pub struct PlannerApp {
     saved_files: Vec<PathBuf>,
     show_load_modal: bool,
 
-    // Update checker & popup
+    // Update checker & self-updater popup
     update_rx: Option<Receiver<UpdateCheckResult>>,
     update_checking: bool,
     manual_update_check: bool,
     available_update: Option<UpdateInfo>,
     show_update_popup: bool,
+    update_install_rx: Option<Receiver<UpdateInstallEvent>>,
+    update_install_stage: Option<String>,
+    update_install_error: Option<String>,
 
     // Official game icons (on-demand download + local icons/ cache)
     icon_cache: IconCache,
@@ -119,6 +123,7 @@ pub struct PlannerApp {
 impl PlannerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_ficsit_theme(&cc.egui_ctx);
+        cleanup_old_update_artifacts();
         let opt_config = OptimizerConfig::default();
         let initial_opt = solve_and_generate(&opt_config).ok();
         let blueprint = initial_opt
@@ -172,6 +177,9 @@ impl PlannerApp {
             manual_update_check: false,
             available_update: None,
             show_update_popup: false,
+            update_install_rx: None,
+            update_install_stage: None,
+            update_install_error: None,
             icon_cache: IconCache::new(cc.egui_ctx.clone()),
         }
     }
@@ -346,6 +354,38 @@ impl PlannerApp {
         self.manual_update_check = false;
     }
 
+    fn poll_update_install(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        let mut should_close = false;
+        if let Some(rx) = &self.update_install_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    UpdateInstallEvent::Stage(msg) => {
+                        self.update_install_stage = Some(msg);
+                        self.update_install_error = None;
+                    }
+                    UpdateInstallEvent::Restarting => {
+                        self.update_install_stage = Some("Restarting...".to_string());
+                        finished = true;
+                        should_close = true;
+                    }
+                    UpdateInstallEvent::Failed(err) => {
+                        self.update_install_stage = None;
+                        self.update_install_error = Some(err.clone());
+                        self.status_msg = Some((format!("Auto-update failed: {err}"), true));
+                        finished = true;
+                    }
+                }
+            }
+        }
+        if finished {
+            self.update_install_rx = None;
+        }
+        if should_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn run_optimizer(&mut self, cfg: OptimizerConfig) {
         self.opt_config = cfg;
         match solve_and_generate(&self.opt_config) {
@@ -384,6 +424,7 @@ impl eframe::App for PlannerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.icon_cache.poll(ctx);
         self.poll_update_result();
+        self.poll_update_install(ctx);
         self.handle_shortcuts(ctx);
 
         // Top toolbar
@@ -548,27 +589,80 @@ impl eframe::App for PlannerApp {
                         }
 
                         ui.separator();
+                        let is_installing = self.update_install_rx.is_some();
+
+                        if let Some(stage) = &self.update_install_stage {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new(stage)
+                                        .strong()
+                                        .color(Color32::from_rgb(125, 225, 255)),
+                                );
+                            });
+                            ui.add_space(4.0);
+                        } else if let Some(err) = &self.update_install_error {
+                            ui.label(
+                                egui::RichText::new(format!("Update failed: {err}"))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(245, 105, 105)),
+                            );
+                            ui.add_space(4.0);
+                        } else {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Your saved blueprints/ and cached icons/ are preserved.",
+                                )
+                                .size(11.5)
+                                .color(Color32::from_rgb(148, 162, 184)),
+                            );
+                            ui.add_space(4.0);
+                        }
+
                         ui.horizontal(|ui| {
                             if let Some(dl_url) = &info.download_url {
-                                let dl_btn = egui::Button::new(
-                                    egui::RichText::new("Download Portable ZIP")
-                                        .strong()
-                                        .color(Color32::from_rgb(20, 20, 20)),
+                                let upd_btn = egui::Button::new(
+                                    egui::RichText::new(if is_installing {
+                                        "Updating..."
+                                    } else {
+                                        "Update & Restart"
+                                    })
+                                    .strong()
+                                    .color(Color32::from_rgb(20, 20, 20)),
                                 )
                                 .fill(Color32::from_rgb(250, 149, 73));
-                                if ui.add(dl_btn).clicked() {
+                                if ui.add_enabled(!is_installing, upd_btn).clicked() {
+                                    self.update_install_error = None;
+                                    self.update_install_stage =
+                                        Some(format!("Downloading v{}...", info.version));
+                                    self.update_install_rx = Some(spawn_self_update(
+                                        dl_url.clone(),
+                                        info.version.clone(),
+                                        ctx.clone(),
+                                    ));
+                                }
+
+                                if self.update_install_error.is_some()
+                                    && ui.button("Download ZIP Manually").clicked()
+                                {
                                     ctx.open_url(egui::OpenUrl::new_tab(dl_url));
                                 }
                             }
 
-                            if ui.button("Open Release Page").clicked() {
+                            if ui
+                                .add_enabled(!is_installing, egui::Button::new("Release Page"))
+                                .clicked()
+                            {
                                 ctx.open_url(egui::OpenUrl::new_tab(&info.release_url));
                             }
 
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("Later").clicked() {
+                                    if ui
+                                        .add_enabled(!is_installing, egui::Button::new("Later"))
+                                        .clicked()
+                                    {
                                         self.show_update_popup = false;
                                     }
                                 },
