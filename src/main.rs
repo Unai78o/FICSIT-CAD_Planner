@@ -3,6 +3,7 @@
 mod app;
 mod blueprint;
 mod game_data;
+mod icons;
 mod optimizer;
 mod router;
 mod updater;

@@ -310,8 +310,40 @@ pub enum ItemId {
     AIExpansionServer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemCategory {
+    Ingots,
+    Basic,
+    Fluids,
+    Mechanical,
+    Electronics,
+    LateGame,
+}
+
+impl ItemCategory {
+    pub const ALL: [ItemCategory; 6] = [
+        ItemCategory::Ingots,
+        ItemCategory::Basic,
+        ItemCategory::Fluids,
+        ItemCategory::Mechanical,
+        ItemCategory::Electronics,
+        ItemCategory::LateGame,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ItemCategory::Ingots => "Ingots",
+            ItemCategory::Basic => "Basic",
+            ItemCategory::Fluids => "Fluids",
+            ItemCategory::Mechanical => "Parts",
+            ItemCategory::Electronics => "Tech",
+            ItemCategory::LateGame => "Late",
+        }
+    }
+}
+
 impl ItemId {
-    pub const ALL_CRAFTABLE: [ItemId; 62] = [
+    pub const ALL_CRAFTABLE: [ItemId; 64] = [
         ItemId::Concrete,
         ItemId::IronIngot,
         ItemId::CopperIngot,
@@ -345,6 +377,7 @@ impl ItemId {
         ItemId::SulfuricAcid,
         ItemId::NitricAcid,
         ItemId::ExcitedPhotonicMatter,
+        ItemId::DarkMatterResidue,
         ItemId::PackagedWater,
         ItemId::PackagedFuel,
         ItemId::ReinforcedIronPlate,
@@ -374,7 +407,90 @@ impl ItemId {
         ItemId::NuclearPasta,
         ItemId::SuperpositionOscillator,
         ItemId::NeuralQuantumProcessor,
+        ItemId::AIExpansionServer,
     ];
+
+    pub fn category(self) -> ItemCategory {
+        match self {
+            ItemId::IronIngot
+            | ItemId::CopperIngot
+            | ItemId::SteelIngot
+            | ItemId::CateriumIngot
+            | ItemId::AluminumIngot
+            | ItemId::FicsiteIngot => ItemCategory::Ingots,
+            ItemId::Water
+            | ItemId::CrudeOil
+            | ItemId::NitrogenGas
+            | ItemId::HeavyOilResidue
+            | ItemId::Fuel
+            | ItemId::Turbofuel
+            | ItemId::AluminaSolution
+            | ItemId::SulfuricAcid
+            | ItemId::NitricAcid
+            | ItemId::ExcitedPhotonicMatter
+            | ItemId::DarkMatterResidue
+            | ItemId::PackagedWater
+            | ItemId::PackagedFuel => ItemCategory::Fluids,
+            ItemId::Concrete
+            | ItemId::IronPlate
+            | ItemId::IronRod
+            | ItemId::Screw
+            | ItemId::Wire
+            | ItemId::Cable
+            | ItemId::CopperSheet
+            | ItemId::Quickwire
+            | ItemId::QuartzCrystal
+            | ItemId::Silica
+            | ItemId::SteelBeam
+            | ItemId::SteelPipe
+            | ItemId::AluminumCasing
+            | ItemId::EmptyCanister
+            | ItemId::CopperPowder
+            | ItemId::ReanimatedSAM
+            | ItemId::Plastic
+            | ItemId::Rubber
+            | ItemId::PetroleumCoke
+            | ItemId::AluminumScrap
+            | ItemId::IronOre
+            | ItemId::CopperOre
+            | ItemId::Limestone
+            | ItemId::Coal
+            | ItemId::CateriumOre
+            | ItemId::RawQuartz
+            | ItemId::Sulfur
+            | ItemId::Bauxite
+            | ItemId::Uranium
+            | ItemId::SAM => ItemCategory::Basic,
+            ItemId::ReinforcedIronPlate
+            | ItemId::Rotor
+            | ItemId::ModularFrame
+            | ItemId::SmartPlating
+            | ItemId::Stator
+            | ItemId::Motor
+            | ItemId::EncasedIndustrialBeam
+            | ItemId::AlcladAluminumSheet
+            | ItemId::HeatSink
+            | ItemId::HeavyModularFrame
+            | ItemId::CoolingSystem
+            | ItemId::FusedModularFrame
+            | ItemId::Battery => ItemCategory::Mechanical,
+            ItemId::CircuitBoard
+            | ItemId::AILimiter
+            | ItemId::ElectromagneticControlRod
+            | ItemId::AutomatedWiring
+            | ItemId::Computer
+            | ItemId::HighSpeedConnector
+            | ItemId::Supercomputer
+            | ItemId::CrystalOscillator => ItemCategory::Electronics,
+            ItemId::Diamonds
+            | ItemId::TimeCrystal
+            | ItemId::DarkMatterCrystal
+            | ItemId::NuclearPasta
+            | ItemId::SuperpositionOscillator
+            | ItemId::NeuralQuantumProcessor
+            | ItemId::AIExpansionServer => ItemCategory::LateGame,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {

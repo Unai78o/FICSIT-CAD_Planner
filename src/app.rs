@@ -3,9 +3,10 @@ use crate::blueprint::{
     PlacedBuilding, Rotation, WorldPort,
 };
 use crate::game_data::{
-    recipe_by_id, recipes_for_building, BeltTier, BuildingKind, ItemId, NodePurity, PipeTier,
-    PortKind, PortMedium, FOUNDATION_SIZE_M,
+    default_recipe_for_item, recipe_by_id, recipes_for_building, BeltTier, BuildingKind,
+    ItemCategory, ItemId, NodePurity, PipeTier, PortKind, PortMedium, FOUNDATION_SIZE_M,
 };
+use crate::icons::{IconCache, IconKey};
 use crate::optimizer::{
     preset_configs, solve_and_generate, OptimizationResult, OptimizerConfig,
 };
@@ -92,6 +93,10 @@ pub struct PlannerApp {
     opt_config: OptimizerConfig,
     opt_new_item: ItemId,
     opt_new_rate: f32,
+    show_item_picker: bool,
+    item_picker_query: String,
+    item_picker_category: Option<ItemCategory>,
+    item_picker_focus_search: bool,
     last_opt_result: Option<OptimizationResult>,
 
     // Save/load & status bar
@@ -106,6 +111,9 @@ pub struct PlannerApp {
     manual_update_check: bool,
     available_update: Option<UpdateInfo>,
     show_update_popup: bool,
+
+    // Official game icons (on-demand download + local icons/ cache)
+    icon_cache: IconCache,
 }
 
 impl PlannerApp {
@@ -147,6 +155,10 @@ impl PlannerApp {
             opt_config,
             opt_new_item: ItemId::IronPlate,
             opt_new_rate: 20.0,
+            show_item_picker: false,
+            item_picker_query: String::new(),
+            item_picker_category: None,
+            item_picker_focus_search: false,
             last_opt_result: initial_opt,
             status_msg: Some((
                 "Ready: starter Limestone -> Concrete blueprint loaded.".to_string(),
@@ -160,6 +172,7 @@ impl PlannerApp {
             manual_update_check: false,
             available_update: None,
             show_update_popup: false,
+            icon_cache: IconCache::new(cc.egui_ctx.clone()),
         }
     }
 
@@ -369,6 +382,7 @@ impl PlannerApp {
 
 impl eframe::App for PlannerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.icon_cache.poll(ctx);
         self.poll_update_result();
         self.handle_shortcuts(ctx);
 
@@ -485,6 +499,11 @@ impl eframe::App for PlannerApp {
                         self.show_load_modal = false;
                     }
                 });
+        }
+
+        // Searchable Material Picker modal (for Target Outputs)
+        if self.show_item_picker {
+            self.ui_item_picker_window(ctx);
         }
 
         // Update Available popup
@@ -728,6 +747,7 @@ impl PlannerApp {
                 self.selection = None;
                 self.dragging_building_id = None;
                 self.conduit_drag_mode = None;
+                self.show_item_picker = false;
                 self.tool = ToolMode::Select;
             }
         });
@@ -755,18 +775,9 @@ impl PlannerApp {
                 .default_open(default_open)
                 .show(ui, |ui| {
                     for &kind in list {
-                        let (w, h) = kind.size_m();
-                        let mw = kind.base_power_mw();
-                        let mw_txt = if mw < 0.0 {
-                            format!("+{:.0} MW", -mw)
-                        } else if mw == 0.0 {
-                            "0 MW".to_string()
-                        } else {
-                            format!("{:.0} MW", mw)
-                        };
                         let selected = self.tool == ToolMode::Build && self.build_kind == kind;
-                        let text = format!("{}  ({w:.0}×{h:.0}m · {mw_txt})", kind.label());
-                        if ui.selectable_label(selected, text).clicked() {
+                        if building_palette_row(ui, kind, selected, &mut self.icon_cache).clicked()
+                        {
                             self.build_kind = kind;
                             self.tool = ToolMode::Build;
                             self.clear_belt_draft();
@@ -862,12 +873,20 @@ impl PlannerApp {
         let mut remove_idx: Option<usize> = None;
         for (idx, (item, rate)) in self.opt_config.targets.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                ui.label(item.short_label());
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
+                let tex = if ui.is_rect_visible(icon_rect) {
+                    self.icon_cache.get_or_request(IconKey::Item(*item))
+                } else {
+                    None
+                };
+                paint_item_icon(ui.painter(), icon_rect, *item, tex);
+                ui.label(item.short_label()).on_hover_text(item.label());
                 ui.add(
                     egui::DragValue::new(rate)
                         .speed(1.0)
                         .range(1.0..=1200.0)
-                        .suffix("/m"),
+                        .suffix(item.unit_suffix()),
                 );
                 if targets_len > 1 && trash_icon_button(ui, "Remove output").clicked() {
                     remove_idx = Some(idx);
@@ -879,21 +898,22 @@ impl PlannerApp {
         }
 
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("opt_new_item_combo")
-                .width(140.0)
-                .selected_text(self.opt_new_item.label())
-                .show_ui(ui, |ui| {
-                    for it in ItemId::ALL_CRAFTABLE {
-                        ui.selectable_value(&mut self.opt_new_item, it, it.label());
-                    }
-                });
+            let trigger_tex = self
+                .icon_cache
+                .get_or_request(IconKey::Item(self.opt_new_item));
+            if item_picker_trigger_button(ui, self.opt_new_item, trigger_tex, 152.0).clicked() {
+                self.show_item_picker = !self.show_item_picker;
+                if self.show_item_picker {
+                    self.item_picker_focus_search = true;
+                }
+            }
             ui.add(
                 egui::DragValue::new(&mut self.opt_new_rate)
                     .speed(1.0)
                     .range(1.0..=600.0)
-                    .suffix("/m"),
+                    .suffix(self.opt_new_item.unit_suffix()),
             );
-            if ui.button("+").clicked() {
+            if ui.button("+").on_hover_text("Add target output").clicked() {
                 if let Some(existing) = self
                     .opt_config
                     .targets
@@ -916,13 +936,23 @@ impl PlannerApp {
             .show(ui, |ui| {
                 for kind in BuildingKind::OPTIMIZER_EXTRACTION {
                     let mut enabled = self.opt_config.allowed_buildings.contains(&kind);
-                    if ui.checkbox(&mut enabled, kind.label()).changed() {
-                        if enabled {
-                            self.opt_config.allowed_buildings.insert(kind);
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
+                        let tex = if ui.is_rect_visible(icon_rect) {
+                            self.icon_cache.get_or_request(IconKey::Building(kind))
                         } else {
-                            self.opt_config.allowed_buildings.remove(&kind);
+                            None
+                        };
+                        paint_building_icon(ui.painter(), icon_rect, kind, tex);
+                        if ui.checkbox(&mut enabled, kind.label()).changed() {
+                            if enabled {
+                                self.opt_config.allowed_buildings.insert(kind);
+                            } else {
+                                self.opt_config.allowed_buildings.remove(&kind);
+                            }
                         }
-                    }
+                    });
                 }
             });
         egui::CollapsingHeader::new("Production")
@@ -930,13 +960,23 @@ impl PlannerApp {
             .show(ui, |ui| {
                 for kind in BuildingKind::PRODUCTION_BUILDINGS {
                     let mut enabled = self.opt_config.allowed_buildings.contains(&kind);
-                    if ui.checkbox(&mut enabled, kind.label()).changed() {
-                        if enabled {
-                            self.opt_config.allowed_buildings.insert(kind);
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
+                        let tex = if ui.is_rect_visible(icon_rect) {
+                            self.icon_cache.get_or_request(IconKey::Building(kind))
                         } else {
-                            self.opt_config.allowed_buildings.remove(&kind);
+                            None
+                        };
+                        paint_building_icon(ui.painter(), icon_rect, kind, tex);
+                        if ui.checkbox(&mut enabled, kind.label()).changed() {
+                            if enabled {
+                                self.opt_config.allowed_buildings.insert(kind);
+                            } else {
+                                self.opt_config.allowed_buildings.remove(&kind);
+                            }
                         }
-                    }
+                    });
                 }
             });
 
@@ -1107,12 +1147,31 @@ impl PlannerApp {
                 let mut delete_me = false;
                 if let Some(idx) = self.blueprint.buildings.iter().position(|b| b.id == id) {
                     let kind = self.blueprint.buildings[idx].kind;
-                    ui.label(egui::RichText::new(kind.label()).strong().size(15.0));
                     let (w, h) = kind.size_m();
-                    ui.label(format!(
-                        "Position: ({:.1}m, {:.1}m) · Size: {w:.0}×{h:.0} m",
-                        self.blueprint.buildings[idx].x, self.blueprint.buildings[idx].y
-                    ));
+                    ui.horizontal(|ui| {
+                        let (icon_box, _) =
+                            ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::hover());
+                        ui.painter().rect(
+                            icon_box,
+                            Rounding::same(5.0),
+                            Color32::from_rgb(20, 25, 34),
+                            Stroke::new(1.0_f32, Color32::from_rgb(62, 74, 94)),
+                        );
+                        let tex = self.icon_cache.get_or_request(IconKey::Building(kind));
+                        paint_building_icon(ui.painter(), icon_box.shrink(2.0), kind, tex);
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(kind.label()).strong().size(15.0));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Pos: ({:.1}m, {:.1}m) · {w:.0}×{h:.0} m",
+                                    self.blueprint.buildings[idx].x,
+                                    self.blueprint.buildings[idx].y
+                                ))
+                                .size(11.5)
+                                .color(Color32::from_rgb(165, 178, 198)),
+                            );
+                        });
+                    });
 
                     ui.horizontal(|ui| {
                         ui.label(format!(
@@ -1182,30 +1241,48 @@ impl PlannerApp {
                         let scale = (self.blueprint.buildings[idx].clock_pct / 100.0)
                             * self.blueprint.buildings[idx].purity_multiplier();
                         for &(it, ir) in rec.inputs {
-                            ui.label(format!(
-                                "<- {:.2}{} {}",
-                                ir * scale,
-                                it.unit_suffix(),
-                                it.label()
-                            ));
+                            ui.horizontal(|ui| {
+                                let (ir_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+                                let tex = self.icon_cache.get_or_request(IconKey::Item(it));
+                                paint_item_icon(ui.painter(), ir_rect, it, tex);
+                                ui.label(format!(
+                                    "<- {:.2}{} {}",
+                                    ir * scale,
+                                    it.unit_suffix(),
+                                    it.label()
+                                ));
+                            });
                         }
-                        ui.label(format!(
-                            "-> {:.2}{} {}",
-                            rec.output.1 * scale,
-                            rec.output.0.unit_suffix(),
-                            rec.output.0.label()
-                        ));
+                        ui.horizontal(|ui| {
+                            let (out_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+                            let tex = self.icon_cache.get_or_request(IconKey::Item(rec.output.0));
+                            paint_item_icon(ui.painter(), out_rect, rec.output.0, tex);
+                            ui.label(format!(
+                                "-> {:.2}{} {}",
+                                rec.output.1 * scale,
+                                rec.output.0.unit_suffix(),
+                                rec.output.0.label()
+                            ));
+                        });
                         if let Some((byp_it, byp_r)) = rec.byproduct {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "+ {:.2}{} {} (byproduct)",
-                                    byp_r * scale,
-                                    byp_it.unit_suffix(),
-                                    byp_it.label()
-                                ))
-                                .size(11.5)
-                                .color(Color32::from_rgb(130, 210, 240)),
-                            );
+                            ui.horizontal(|ui| {
+                                let (byp_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+                                let tex = self.icon_cache.get_or_request(IconKey::Item(byp_it));
+                                paint_item_icon(ui.painter(), byp_rect, byp_it, tex);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "+ {:.2}{} {} (byproduct)",
+                                        byp_r * scale,
+                                        byp_it.unit_suffix(),
+                                        byp_it.label()
+                                    ))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(130, 210, 240)),
+                                );
+                            });
                         }
                     }
 
@@ -1493,11 +1570,26 @@ impl PlannerApp {
                 } else {
                     Color32::from_rgb(185, 200, 222)
                 };
-                ui.label(
-                    egui::RichText::new(format!("{:.1}{} {}", rate, item.unit_suffix(), item.label()))
+                ui.horizontal(|ui| {
+                    let (ic_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+                    let tex = if ui.is_rect_visible(ic_rect) {
+                        self.icon_cache.get_or_request(IconKey::Item(*item))
+                    } else {
+                        None
+                    };
+                    paint_item_icon(ui.painter(), ic_rect, *item, tex);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{:.1}{} {}",
+                            rate,
+                            item.unit_suffix(),
+                            item.label()
+                        ))
                         .size(12.0)
                         .color(col),
-                );
+                    );
+                });
             }
         }
 
@@ -1513,11 +1605,26 @@ impl PlannerApp {
                 } else {
                     Color32::from_rgb(245, 175, 95)
                 };
-                ui.label(
-                    egui::RichText::new(format!("{:+.1}{} {}", net, item.unit_suffix(), item.label()))
+                ui.horizontal(|ui| {
+                    let (ic_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+                    let tex = if ui.is_rect_visible(ic_rect) {
+                        self.icon_cache.get_or_request(IconKey::Item(*item))
+                    } else {
+                        None
+                    };
+                    paint_item_icon(ui.painter(), ic_rect, *item, tex);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{:+.1}{} {}",
+                            net,
+                            item.unit_suffix(),
+                            item.label()
+                        ))
                         .size(12.0)
                         .color(color),
-                );
+                    );
+                });
             }
         }
 
@@ -2381,36 +2488,8 @@ impl PlannerApp {
                                     .color(Color32::from_rgb(140, 196, 224)),
                             );
                             for pt in PipeTier::ALL {
-                                let c = pipe_color(pt);
                                 let active = self.tool == ToolMode::Pipe && self.pipe_tier == pt;
-                                let rings = match pt {
-                                    PipeTier::Mk1 => "◯",
-                                    PipeTier::Mk2 => "◎",
-                                };
-                                let label = format!(
-                                    "{} {} {:.0} m³",
-                                    rings,
-                                    pt.short_label(),
-                                    pt.capacity_per_min()
-                                );
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(label)
-                                        .size(10.5)
-                                        .strong()
-                                        .color(if active {
-                                            Color32::from_rgb(14, 22, 30)
-                                        } else {
-                                            c
-                                        }),
-                                )
-                                .fill(if active {
-                                    c
-                                } else {
-                                    Color32::from_rgb(20, 32, 42)
-                                })
-                                .stroke(Stroke::new(1.3_f32, c))
-                                .rounding(Rounding::same(8.0));
-                                let resp = ui.add(btn);
+                                let resp = pipe_hud_button(ui, pt, active);
                                 if resp.hovered() {
                                     self.hovered_legend_pipe_tier = Some(pt);
                                 }
@@ -2422,6 +2501,162 @@ impl PlannerApp {
                         });
                     });
             });
+    }
+
+    fn ui_item_picker_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_item_picker;
+        let mut chosen: Option<(ItemId, bool)> = None;
+        let shift_held = ctx.input(|i| i.modifiers.shift);
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            open = false;
+        }
+
+        egui::Window::new("Select Target Material")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .default_height(460.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Search:")
+                            .strong()
+                            .color(Color32::from_rgb(200, 212, 230)),
+                    );
+                    let search_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.item_picker_query)
+                            .hint_text("Type name, fluid, or machine (e.g. plastic, blender)...")
+                            .desired_width(ui.available_width() - 56.0),
+                    );
+                    if self.item_picker_focus_search {
+                        search_resp.request_focus();
+                        self.item_picker_focus_search = false;
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.item_picker_query.clear();
+                        search_resp.request_focus();
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    if ui
+                        .selectable_label(self.item_picker_category.is_none(), "All")
+                        .clicked()
+                    {
+                        self.item_picker_category = None;
+                    }
+                    for cat in ItemCategory::ALL {
+                        let sel = self.item_picker_category == Some(cat);
+                        if ui.selectable_label(sel, cat.label()).clicked() {
+                            self.item_picker_category = Some(cat);
+                        }
+                    }
+                });
+
+                ui.label(
+                    egui::RichText::new("Click a material to select it · Shift+Click to add immediately")
+                        .size(11.0)
+                        .color(Color32::from_rgb(142, 158, 180)),
+                );
+                ui.separator();
+
+                let q = self.item_picker_query.trim().to_lowercase();
+                let filtered: Vec<ItemId> = ItemId::ALL_CRAFTABLE
+                    .iter()
+                    .copied()
+                    .filter(|&it| {
+                        if let Some(cat) = self.item_picker_category {
+                            if it.category() != cat {
+                                return false;
+                            }
+                        }
+                        if q.is_empty() {
+                            return true;
+                        }
+                        let bld_name = default_recipe_for_item(it, self.opt_config.use_cast_screw)
+                            .map(|r| r.building.label())
+                            .unwrap_or("");
+                        it.label().to_lowercase().contains(&q)
+                            || it.short_label().to_lowercase().contains(&q)
+                            || it.category().label().to_lowercase().contains(&q)
+                            || bld_name.to_lowercase().contains(&q)
+                            || (it.is_fluid() && "fluid pipe liquid gas".contains(&q))
+                    })
+                    .collect();
+
+                if filtered.is_empty() {
+                    ui.add_space(16.0);
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            egui::RichText::new("No matching materials found.")
+                                .color(Color32::from_rgb(165, 178, 198)),
+                        );
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(340.0)
+                        .show(ui, |ui| {
+                            let avail_w = ui.available_width();
+                            let cols = if avail_w >= 410.0 { 2 } else { 1 };
+                            let card_w = ((avail_w - 8.0 * (cols as f32 - 1.0)) / cols as f32)
+                                .max(180.0);
+
+                            for row in filtered.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    for &item in row {
+                                        let is_cur = self.opt_new_item == item;
+                                        let bld_lbl = default_recipe_for_item(
+                                            item,
+                                            self.opt_config.use_cast_screw,
+                                        )
+                                        .map(|r| r.building.short_label())
+                                        .unwrap_or("Craft");
+                                        let sub = if item.is_fluid() {
+                                            format!("{bld_lbl} · Fluid (m³/m)")
+                                        } else {
+                                            format!("{bld_lbl} · {}", item.category().label())
+                                        };
+                                        if item_picker_card(
+                                            ui,
+                                            item,
+                                            &sub,
+                                            is_cur,
+                                            card_w,
+                                            &mut self.icon_cache,
+                                        )
+                                        .clicked()
+                                        {
+                                            chosen = Some((item, shift_held));
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+            });
+
+        if let Some((item, add_now)) = chosen {
+            self.opt_new_item = item;
+            if add_now {
+                if let Some(existing) = self
+                    .opt_config
+                    .targets
+                    .iter_mut()
+                    .find(|(it, _)| *it == item)
+                {
+                    existing.1 += self.opt_new_rate;
+                } else {
+                    self.opt_config.targets.push((item, self.opt_new_rate));
+                }
+            }
+            open = false;
+        }
+        self.show_item_picker = open;
     }
 
     fn reroute_single_belt(&mut self, belt_id: u64) {
@@ -3123,38 +3358,7 @@ impl PlannerApp {
         let max_s = self.world_to_screen(rect, x1, y1);
         let b_rect = Rect::from_min_max(min_s, max_s);
 
-        let base_color = match b.kind {
-            BuildingKind::MinerMk1 => Color32::from_rgb(214, 134, 52),
-            BuildingKind::MinerMk2 => Color32::from_rgb(232, 158, 56),
-            BuildingKind::MinerMk3 => Color32::from_rgb(245, 192, 68),
-            BuildingKind::WaterExtractor => Color32::from_rgb(46, 152, 214),
-            BuildingKind::OilExtractor => Color32::from_rgb(64, 92, 128),
-            BuildingKind::ResourceWellPressurizer => Color32::from_rgb(84, 148, 178),
-            BuildingKind::ResourceWellExtractor => Color32::from_rgb(56, 178, 196),
-            BuildingKind::Smelter | BuildingKind::Foundry => Color32::from_rgb(196, 86, 68),
-            BuildingKind::Constructor => Color32::from_rgb(66, 130, 198),
-            BuildingKind::Assembler => Color32::from_rgb(118, 96, 204),
-            BuildingKind::Manufacturer => Color32::from_rgb(156, 88, 208),
-            BuildingKind::Packager => Color32::from_rgb(84, 168, 142),
-            BuildingKind::Refinery => Color32::from_rgb(198, 114, 72),
-            BuildingKind::Blender => Color32::from_rgb(72, 166, 196),
-            BuildingKind::ParticleAccelerator => Color32::from_rgb(176, 84, 156),
-            BuildingKind::Converter => Color32::from_rgb(142, 112, 224),
-            BuildingKind::QuantumEncoder => Color32::from_rgb(96, 196, 232),
-            BuildingKind::Splitter => Color32::from_rgb(56, 168, 168),
-            BuildingKind::Merger => Color32::from_rgb(176, 108, 186),
-            BuildingKind::StorageContainer | BuildingKind::IndustrialStorageContainer => {
-                Color32::from_rgb(76, 164, 104)
-            }
-            BuildingKind::PipelineJunctionCross => Color32::from_rgb(44, 184, 212),
-            BuildingKind::PipelinePumpMk1 => Color32::from_rgb(64, 168, 214),
-            BuildingKind::PipelinePumpMk2 => Color32::from_rgb(86, 142, 245),
-            BuildingKind::FluidBuffer | BuildingKind::IndustrialFluidBuffer => {
-                Color32::from_rgb(48, 138, 184)
-            }
-            BuildingKind::BiomassBurner => Color32::from_rgb(154, 178, 62),
-            BuildingKind::PowerPoleMk1 => Color32::from_rgb(232, 196, 68),
-        };
+        let base_color = building_color(b.kind);
 
         let fill = if ghost {
             Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), 70)
@@ -3459,6 +3663,671 @@ fn trash_text_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         );
     }
     response
+}
+
+fn pipe_hud_button(ui: &mut egui::Ui, tier: PipeTier, active: bool) -> egui::Response {
+    let c = pipe_color(tier);
+    let text = format!("{} {:.0} m³", tier.short_label(), tier.capacity_per_min());
+    let font = FontId::proportional(10.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font.clone(), Color32::WHITE);
+    let icon_w = 20.0_f32;
+    let desired = Vec2::new(icon_w + galley.size().x + 16.0, 21.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if active {
+            c
+        } else if response.hovered() {
+            Color32::from_rgb(30, 48, 62)
+        } else {
+            Color32::from_rgb(20, 32, 42)
+        };
+        let painter = ui.painter();
+        painter.rect(rect, Rounding::same(8.0), fill, Stroke::new(1.3_f32, c));
+
+        // Mini tubular pipe icon with 1 copper ring (Mk.1) or 2 bright rings (Mk.2)
+        let cy = rect.center().y;
+        let x0 = rect.min.x + 6.0;
+        let x1 = x0 + 14.0;
+        let casing_col = Color32::from_rgb(12, 22, 32);
+        let tube_col = if active {
+            Color32::from_rgb(24, 52, 72)
+        } else {
+            c
+        };
+        painter.line_segment([Pos2::new(x0, cy), Pos2::new(x1, cy)], Stroke::new(6.2_f32, casing_col));
+        painter.line_segment([Pos2::new(x0, cy), Pos2::new(x1, cy)], Stroke::new(3.8_f32, tube_col));
+        painter.line_segment(
+            [Pos2::new(x0, cy - 0.5), Pos2::new(x1, cy - 0.5)],
+            Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(230, 250, 255, 190)),
+        );
+        let mid_x = (x0 + x1) * 0.5;
+        match tier {
+            PipeTier::Mk1 => {
+                painter.line_segment(
+                    [Pos2::new(mid_x, cy - 4.0), Pos2::new(mid_x, cy + 4.0)],
+                    Stroke::new(1.8_f32, Color32::from_rgb(232, 152, 86)),
+                );
+            }
+            PipeTier::Mk2 => {
+                for dx in [-2.2_f32, 2.2_f32] {
+                    painter.line_segment(
+                        [Pos2::new(mid_x + dx, cy - 4.0), Pos2::new(mid_x + dx, cy + 4.0)],
+                        Stroke::new(1.6_f32, Color32::from_rgb(210, 245, 255)),
+                    );
+                }
+            }
+        }
+
+        let txt_col = if active {
+            Color32::from_rgb(14, 22, 30)
+        } else {
+            c
+        };
+        painter.text(
+            Pos2::new(x1 + 5.0, cy),
+            Align2::LEFT_CENTER,
+            text,
+            font,
+            txt_col,
+        );
+    }
+    response
+}
+
+fn building_color(kind: BuildingKind) -> Color32 {
+    match kind {
+        BuildingKind::MinerMk1 => Color32::from_rgb(214, 134, 52),
+        BuildingKind::MinerMk2 => Color32::from_rgb(232, 158, 56),
+        BuildingKind::MinerMk3 => Color32::from_rgb(245, 192, 68),
+        BuildingKind::WaterExtractor => Color32::from_rgb(46, 152, 214),
+        BuildingKind::OilExtractor => Color32::from_rgb(64, 92, 128),
+        BuildingKind::ResourceWellPressurizer => Color32::from_rgb(84, 148, 178),
+        BuildingKind::ResourceWellExtractor => Color32::from_rgb(56, 178, 196),
+        BuildingKind::Smelter | BuildingKind::Foundry => Color32::from_rgb(196, 86, 68),
+        BuildingKind::Constructor => Color32::from_rgb(66, 130, 198),
+        BuildingKind::Assembler => Color32::from_rgb(118, 96, 204),
+        BuildingKind::Manufacturer => Color32::from_rgb(156, 88, 208),
+        BuildingKind::Packager => Color32::from_rgb(84, 168, 142),
+        BuildingKind::Refinery => Color32::from_rgb(198, 114, 72),
+        BuildingKind::Blender => Color32::from_rgb(72, 166, 196),
+        BuildingKind::ParticleAccelerator => Color32::from_rgb(176, 84, 156),
+        BuildingKind::Converter => Color32::from_rgb(142, 112, 224),
+        BuildingKind::QuantumEncoder => Color32::from_rgb(96, 196, 232),
+        BuildingKind::Splitter => Color32::from_rgb(56, 168, 168),
+        BuildingKind::Merger => Color32::from_rgb(176, 108, 186),
+        BuildingKind::StorageContainer | BuildingKind::IndustrialStorageContainer => {
+            Color32::from_rgb(76, 164, 104)
+        }
+        BuildingKind::PipelineJunctionCross => Color32::from_rgb(44, 184, 212),
+        BuildingKind::PipelinePumpMk1 => Color32::from_rgb(64, 168, 214),
+        BuildingKind::PipelinePumpMk2 => Color32::from_rgb(86, 142, 245),
+        BuildingKind::FluidBuffer | BuildingKind::IndustrialFluidBuffer => {
+            Color32::from_rgb(48, 138, 184)
+        }
+        BuildingKind::BiomassBurner => Color32::from_rgb(154, 178, 62),
+        BuildingKind::PowerPoleMk1 => Color32::from_rgb(232, 196, 68),
+    }
+}
+
+fn paint_item_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    item: ItemId,
+    tex: Option<egui::TextureId>,
+) {
+    if let Some(tex_id) = tex {
+        painter.image(
+            tex_id,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        draw_item_icon(painter, rect, item);
+    }
+}
+
+fn paint_building_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    kind: BuildingKind,
+    tex: Option<egui::TextureId>,
+) {
+    if let Some(tex_id) = tex {
+        painter.image(
+            tex_id,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        let c = building_color(kind);
+        painter.rect(
+            rect.shrink(1.5),
+            Rounding::same(3.0),
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 185),
+            Stroke::new(1.0_f32, c),
+        );
+    }
+}
+
+fn building_palette_row(
+    ui: &mut egui::Ui,
+    kind: BuildingKind,
+    selected: bool,
+    icon_cache: &mut IconCache,
+) -> egui::Response {
+    let width = ui.available_width().max(180.0);
+    let desired = Vec2::new(width, 28.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let tex = icon_cache.get_or_request(IconKey::Building(kind));
+        let painter = ui.painter();
+        let fill = if selected {
+            Color32::from_rgb(250, 149, 73)
+        } else if response.hovered() {
+            Color32::from_rgb(48, 58, 74)
+        } else {
+            Color32::from_rgb(31, 38, 49)
+        };
+        let border = if selected {
+            Stroke::new(1.2_f32, Color32::from_rgb(255, 200, 130))
+        } else if response.hovered() {
+            Stroke::new(1.0_f32, Color32::from_rgb(95, 114, 142))
+        } else {
+            Stroke::new(0.8_f32, Color32::from_rgb(44, 53, 68))
+        };
+        painter.rect(rect, Rounding::same(4.0), fill, border);
+
+        let icon_box = Rect::from_min_size(
+            Pos2::new(rect.min.x + 3.0, rect.center().y - 11.0),
+            Vec2::new(22.0, 22.0),
+        );
+        painter.rect(
+            icon_box,
+            Rounding::same(3.5),
+            Color32::from_rgb(20, 25, 34),
+            Stroke::new(0.7_f32, Color32::from_rgb(56, 68, 86)),
+        );
+        paint_building_icon(painter, icon_box.shrink(1.0), kind, tex);
+
+        let (w, h) = kind.size_m();
+        let mw = kind.base_power_mw();
+        let mw_txt = if mw < 0.0 {
+            format!("+{:.0}MW", -mw)
+        } else if mw == 0.0 {
+            "0MW".to_string()
+        } else {
+            format!("{:.0}MW", mw)
+        };
+        let meta = format!("{w:.0}×{h:.0}m · {mw_txt}");
+
+        let meta_col = if selected {
+            Color32::from_rgb(38, 28, 18)
+        } else {
+            Color32::from_rgb(142, 156, 178)
+        };
+        let meta_galley =
+            painter.layout_no_wrap(meta.clone(), FontId::proportional(10.5), meta_col);
+        let meta_w = meta_galley.size().x;
+        let meta_x = rect.max.x - 6.0;
+
+        let name_x = icon_box.max.x + 6.0;
+        let name_max_x = (meta_x - meta_w - 6.0).max(name_x + 30.0);
+        let name_clip = Rect::from_min_max(
+            Pos2::new(name_x, rect.min.y),
+            Pos2::new(name_max_x, rect.max.y),
+        );
+        painter.with_clip_rect(name_clip).text(
+            Pos2::new(name_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            kind.label(),
+            FontId::proportional(12.2),
+            if selected {
+                Color32::from_rgb(18, 20, 24)
+            } else {
+                Color32::from_rgb(230, 236, 246)
+            },
+        );
+        painter.text(
+            Pos2::new(meta_x, rect.center().y),
+            Align2::RIGHT_CENTER,
+            meta,
+            FontId::proportional(10.5),
+            meta_col,
+        );
+    }
+    response
+}
+
+fn item_picker_trigger_button(
+    ui: &mut egui::Ui,
+    item: ItemId,
+    tex: Option<egui::TextureId>,
+    width: f32,
+) -> egui::Response {
+    let desired = Vec2::new(width, 24.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        let painter = ui.painter();
+        let fill = if response.hovered() {
+            Color32::from_rgb(54, 65, 82)
+        } else {
+            Color32::from_rgb(40, 48, 62)
+        };
+        let border = if response.hovered() {
+            Stroke::new(1.2_f32, Color32::from_rgb(250, 149, 73))
+        } else {
+            visuals.bg_stroke
+        };
+        painter.rect(rect, Rounding::same(4.0), fill, border);
+
+        let icon_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x + 4.0, rect.center().y - 9.0),
+            Vec2::new(18.0, 18.0),
+        );
+        paint_item_icon(painter, icon_rect, item, tex);
+
+        let text_max_w = (rect.width() - 38.0).max(20.0);
+        let text_clip = Rect::from_min_max(
+            Pos2::new(rect.min.x + 25.0, rect.min.y),
+            Pos2::new(rect.min.x + 25.0 + text_max_w, rect.max.y),
+        );
+        painter.with_clip_rect(text_clip).text(
+            Pos2::new(rect.min.x + 25.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            item.label(),
+            FontId::proportional(12.0),
+            Color32::from_rgb(232, 238, 248),
+        );
+
+        // Clean vector down-arrow chevron (no font glyph issues)
+        let ax = rect.max.x - 10.0;
+        let ay = rect.center().y;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(ax - 3.5, ay - 2.0),
+                Pos2::new(ax + 3.5, ay - 2.0),
+                Pos2::new(ax, ay + 2.8),
+            ],
+            Color32::from_rgb(175, 190, 210),
+            Stroke::NONE,
+        ));
+    }
+    response.on_hover_text("Click to search & pick a target material")
+}
+
+fn item_picker_card(
+    ui: &mut egui::Ui,
+    item: ItemId,
+    subtitle: &str,
+    selected: bool,
+    width: f32,
+    icon_cache: &mut IconCache,
+) -> egui::Response {
+    let desired = Vec2::new(width, 40.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let tex = icon_cache.get_or_request(IconKey::Item(item));
+        let painter = ui.painter();
+        let fill = if selected {
+            Color32::from_rgb(56, 68, 86)
+        } else if response.hovered() {
+            Color32::from_rgb(46, 56, 72)
+        } else {
+            Color32::from_rgb(33, 40, 52)
+        };
+        let border = if selected {
+            Stroke::new(1.5_f32, Color32::from_rgb(250, 149, 73))
+        } else if response.hovered() {
+            Stroke::new(1.2_f32, Color32::from_rgb(120, 146, 180))
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgb(52, 62, 78))
+        };
+        painter.rect(rect, Rounding::same(5.0), fill, border);
+
+        let icon_box = Rect::from_min_size(
+            Pos2::new(rect.min.x + 6.0, rect.center().y - 14.0),
+            Vec2::new(28.0, 28.0),
+        );
+        painter.rect(
+            icon_box,
+            Rounding::same(4.0),
+            Color32::from_rgb(20, 25, 34),
+            Stroke::new(0.8_f32, Color32::from_rgb(58, 70, 88)),
+        );
+        paint_item_icon(painter, icon_box.shrink(1.5), item, tex);
+
+        let tx = icon_box.max.x + 8.0;
+        let clip = Rect::from_min_max(Pos2::new(tx, rect.min.y), Pos2::new(rect.max.x - 4.0, rect.max.y));
+        let cp = painter.with_clip_rect(clip);
+        cp.text(
+            Pos2::new(tx, rect.min.y + 13.0),
+            Align2::LEFT_CENTER,
+            item.label(),
+            FontId::proportional(12.5),
+            if selected {
+                Color32::from_rgb(255, 224, 178)
+            } else {
+                Color32::from_rgb(232, 238, 248)
+            },
+        );
+        cp.text(
+            Pos2::new(tx, rect.min.y + 28.0),
+            Align2::LEFT_CENTER,
+            subtitle,
+            FontId::proportional(10.5),
+            if item.is_fluid() {
+                Color32::from_rgb(95, 210, 240)
+            } else {
+                Color32::from_rgb(148, 162, 184)
+            },
+        );
+    }
+    response
+}
+
+fn draw_item_icon(painter: &egui::Painter, rect: Rect, item: ItemId) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5;
+    let dark = Color32::from_rgb(18, 22, 30);
+
+    // Helper closures for common Satisfactory item silhouettes
+    let draw_ingot = |main_col: Color32, hi_col: Color32| {
+        let poly = vec![
+            Pos2::new(c.x - r * 0.85, c.y + r * 0.45),
+            Pos2::new(c.x - r * 0.55, c.y - r * 0.45),
+            Pos2::new(c.x + r * 0.55, c.y - r * 0.45),
+            Pos2::new(c.x + r * 0.85, c.y + r * 0.45),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            poly,
+            main_col,
+            Stroke::new(1.0_f32, dark),
+        ));
+        painter.line_segment(
+            [
+                Pos2::new(c.x - r * 0.45, c.y - r * 0.22),
+                Pos2::new(c.x + r * 0.45, c.y - r * 0.22),
+            ],
+            Stroke::new(1.4_f32, hi_col),
+        );
+    };
+
+    let draw_droplet = |col: Color32, sheen: Color32| {
+        let top = Pos2::new(c.x, c.y - r * 0.88);
+        let left = Pos2::new(c.x - r * 0.62, c.y + r * 0.18);
+        let right = Pos2::new(c.x + r * 0.62, c.y + r * 0.18);
+        painter.add(egui::Shape::convex_polygon(
+            vec![top, right, left],
+            col,
+            Stroke::NONE,
+        ));
+        painter.circle_filled(Pos2::new(c.x, c.y + r * 0.24), r * 0.62, col);
+        painter.circle_filled(Pos2::new(c.x - r * 0.2, c.y + r * 0.12), r * 0.2, sheen);
+    };
+
+    let draw_plate = |col: Color32, bolted: bool| {
+        let pr = Rect::from_center_size(c, Vec2::new(r * 1.55, r * 1.35));
+        painter.rect(pr, Rounding::same(2.0), col, Stroke::new(1.0_f32, dark));
+        painter.line_segment(
+            [
+                Pos2::new(pr.min.x + 2.0, pr.min.y + 2.0),
+                Pos2::new(pr.max.x - 2.0, pr.min.y + 2.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+        );
+        if bolted {
+            for (dx, dy) in [(-0.48_f32, -0.38), (0.48, -0.38), (-0.48, 0.38), (0.48, 0.38)] {
+                painter.circle_filled(
+                    Pos2::new(c.x + dx * r, c.y + dy * r),
+                    (r * 0.14).max(1.2),
+                    Color32::from_rgb(45, 52, 64),
+                );
+            }
+        }
+    };
+
+    let draw_coil = |col: Color32| {
+        painter.circle_stroke(c, r * 0.68, Stroke::new((r * 0.28).max(1.6), col));
+        painter.circle_stroke(c, r * 0.32, Stroke::new(1.0_f32, dark));
+    };
+
+    let draw_frame = |col: Color32, heavy: bool| {
+        let outer = Rect::from_center_size(c, Vec2::new(r * 1.45, r * 1.45));
+        let sw = if heavy { 2.2_f32 } else { 1.4_f32 };
+        painter.rect_stroke(outer, Rounding::same(1.5), Stroke::new(sw, col));
+        painter.line_segment([outer.min, outer.max], Stroke::new(1.0_f32, col));
+        painter.line_segment(
+            [
+                Pos2::new(outer.max.x, outer.min.y),
+                Pos2::new(outer.min.x, outer.max.y),
+            ],
+            Stroke::new(1.0_f32, col),
+        );
+    };
+
+    let draw_crystal = |col: Color32, hi: Color32| {
+        let poly = vec![
+            Pos2::new(c.x, c.y - r * 0.88),
+            Pos2::new(c.x + r * 0.68, c.y),
+            Pos2::new(c.x, c.y + r * 0.88),
+            Pos2::new(c.x - r * 0.68, c.y),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            poly,
+            col,
+            Stroke::new(1.0_f32, hi),
+        ));
+    };
+
+    match item {
+        // Ingots
+        ItemId::IronIngot => draw_ingot(Color32::from_rgb(180, 190, 205), Color32::WHITE),
+        ItemId::CopperIngot => draw_ingot(Color32::from_rgb(218, 128, 72), Color32::from_rgb(255, 204, 165)),
+        ItemId::SteelIngot => draw_ingot(Color32::from_rgb(98, 108, 124), Color32::from_rgb(175, 188, 206)),
+        ItemId::CateriumIngot => draw_ingot(Color32::from_rgb(235, 194, 68), Color32::from_rgb(255, 240, 165)),
+        ItemId::AluminumIngot => draw_ingot(Color32::from_rgb(196, 218, 238), Color32::WHITE),
+        ItemId::FicsiteIngot => draw_ingot(Color32::from_rgb(220, 122, 232), Color32::from_rgb(255, 215, 140)),
+
+        // Fluids & Gases
+        ItemId::Water => draw_droplet(Color32::from_rgb(56, 178, 242), Color32::from_rgb(210, 245, 255)),
+        ItemId::CrudeOil => draw_droplet(Color32::from_rgb(52, 56, 68), Color32::from_rgb(125, 134, 152)),
+        ItemId::HeavyOilResidue => draw_droplet(Color32::from_rgb(154, 72, 186), Color32::from_rgb(225, 175, 245)),
+        ItemId::Fuel => draw_droplet(Color32::from_rgb(242, 154, 52), Color32::from_rgb(255, 226, 165)),
+        ItemId::Turbofuel => draw_droplet(Color32::from_rgb(224, 66, 66), Color32::from_rgb(255, 178, 165)),
+        ItemId::AluminaSolution => draw_droplet(Color32::from_rgb(206, 224, 236), Color32::WHITE),
+        ItemId::SulfuricAcid => draw_droplet(Color32::from_rgb(232, 214, 64), Color32::from_rgb(255, 250, 185)),
+        ItemId::NitricAcid => draw_droplet(Color32::from_rgb(212, 236, 175), Color32::WHITE),
+        ItemId::NitrogenGas => {
+            painter.circle_filled(Pos2::new(c.x - r * 0.25, c.y + r * 0.1), r * 0.45, Color32::from_rgb(155, 218, 235));
+            painter.circle_filled(Pos2::new(c.x + r * 0.28, c.y + r * 0.1), r * 0.42, Color32::from_rgb(155, 218, 235));
+            painter.circle_filled(Pos2::new(c.x, c.y - r * 0.2), r * 0.48, Color32::from_rgb(190, 236, 248));
+        }
+        ItemId::ExcitedPhotonicMatter => {
+            painter.circle_filled(c, r * 0.72, Color32::from_rgb(52, 224, 250));
+            painter.circle_filled(c, r * 0.36, Color32::WHITE);
+        }
+        ItemId::DarkMatterResidue => {
+            painter.circle_filled(c, r * 0.75, Color32::from_rgb(122, 48, 198));
+            painter.circle_stroke(c, r * 0.75, Stroke::new(1.4_f32, Color32::from_rgb(232, 130, 255)));
+        }
+
+        // Packaged fluids / Canister
+        ItemId::EmptyCanister => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.1, r * 1.55));
+            painter.rect(b, Rounding::same(3.0), Color32::from_rgb(190, 202, 216), Stroke::new(1.0_f32, dark));
+        }
+        ItemId::PackagedWater => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.1, r * 1.55));
+            painter.rect(b, Rounding::same(3.0), Color32::from_rgb(66, 178, 240), Stroke::new(1.0_f32, Color32::WHITE));
+        }
+        ItemId::PackagedFuel => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.1, r * 1.55));
+            painter.rect(b, Rounding::same(3.0), Color32::from_rgb(242, 152, 54), Stroke::new(1.0_f32, Color32::WHITE));
+        }
+
+        // Plates, sheets, concrete, beams
+        ItemId::Concrete => draw_plate(Color32::from_rgb(156, 158, 154), false),
+        ItemId::IronPlate => draw_plate(Color32::from_rgb(174, 186, 204), false),
+        ItemId::ReinforcedIronPlate => draw_plate(Color32::from_rgb(138, 162, 196), true),
+        ItemId::CopperSheet => draw_plate(Color32::from_rgb(218, 128, 72), false),
+        ItemId::AlcladAluminumSheet => draw_plate(Color32::from_rgb(208, 224, 238), true),
+        ItemId::AluminumCasing => draw_plate(Color32::from_rgb(172, 196, 216), true),
+        ItemId::SteelBeam => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.65, r * 0.72));
+            painter.rect(b, Rounding::same(1.0), Color32::from_rgb(96, 108, 126), Stroke::new(1.0_f32, dark));
+            painter.line_segment([Pos2::new(b.min.x, c.y), Pos2::new(b.max.x, c.y)], Stroke::new(1.4_f32, Color32::from_rgb(168, 182, 200)));
+        }
+        ItemId::EncasedIndustrialBeam => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.65, r * 1.05));
+            painter.rect(b, Rounding::same(1.5), Color32::from_rgb(156, 158, 152), Stroke::new(1.2_f32, Color32::from_rgb(86, 98, 114)));
+            painter.line_segment([Pos2::new(b.min.x + 2.0, c.y), Pos2::new(b.max.x - 2.0, c.y)], Stroke::new(2.0_f32, Color32::from_rgb(76, 86, 102)));
+        }
+
+        // Rods, Pipes, Screws, Wire, Cable
+        ItemId::IronRod => {
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.65, c.y + r * 0.65), Pos2::new(c.x + r * 0.65, c.y - r * 0.65)],
+                Stroke::new((r * 0.45).max(2.6), Color32::from_rgb(176, 188, 206)),
+            );
+        }
+        ItemId::SteelPipe => {
+            painter.circle_stroke(c, r * 0.62, Stroke::new((r * 0.32).max(2.0), Color32::from_rgb(112, 126, 146)));
+        }
+        ItemId::Screw => {
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.5, c.y - r * 0.45), Pos2::new(c.x + r * 0.5, c.y - r * 0.45)],
+                Stroke::new(2.2_f32, Color32::from_rgb(96, 178, 245)),
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - r * 0.4), Pos2::new(c.x, c.y + r * 0.7)],
+                Stroke::new(2.0_f32, Color32::from_rgb(178, 206, 232)),
+            );
+        }
+        ItemId::Wire => draw_coil(Color32::from_rgb(224, 134, 72)),
+        ItemId::Cable => draw_coil(Color32::from_rgb(74, 84, 102)),
+        ItemId::Quickwire => draw_coil(Color32::from_rgb(242, 204, 76)),
+
+        // Plastic, Rubber, Coke, Scrap, Powder, Silica
+        ItemId::Plastic => draw_plate(Color32::from_rgb(56, 146, 232), false),
+        ItemId::Rubber => draw_plate(Color32::from_rgb(56, 62, 74), false),
+        ItemId::PetroleumCoke => {
+            painter.circle_filled(c, r * 0.65, Color32::from_rgb(62, 64, 72));
+            painter.circle_filled(Pos2::new(c.x + r * 0.2, c.y - r * 0.2), r * 0.25, Color32::from_rgb(115, 118, 128));
+        }
+        ItemId::AluminumScrap => draw_plate(Color32::from_rgb(198, 212, 224), false),
+        ItemId::CopperPowder => {
+            painter.circle_filled(Pos2::new(c.x, c.y + r * 0.2), r * 0.68, Color32::from_rgb(218, 126, 68));
+        }
+        ItemId::Silica => draw_crystal(Color32::from_rgb(226, 228, 232), Color32::WHITE),
+        ItemId::QuartzCrystal => draw_crystal(Color32::from_rgb(232, 168, 214), Color32::from_rgb(255, 225, 246)),
+        ItemId::ReanimatedSAM => draw_crystal(Color32::from_rgb(164, 82, 224), Color32::from_rgb(232, 168, 255)),
+
+        // Mechanical Parts
+        ItemId::Rotor => {
+            painter.circle_filled(c, r * 0.45, Color32::from_rgb(172, 186, 206));
+            for i in 0..4 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_2;
+                let dir = Vec2::new(a.cos(), a.sin());
+                painter.line_segment([c, c + dir * (r * 0.85)], Stroke::new(2.0_f32, Color32::from_rgb(235, 166, 78)));
+            }
+        }
+        ItemId::Stator => {
+            painter.circle_stroke(c, r * 0.65, Stroke::new(2.2_f32, Color32::from_rgb(138, 152, 174)));
+            painter.circle_stroke(c, r * 0.35, Stroke::new(1.8_f32, Color32::from_rgb(224, 134, 72)));
+        }
+        ItemId::Motor => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.45, r * 1.25));
+            painter.rect(b, Rounding::same(3.0), Color32::from_rgb(92, 114, 146), Stroke::new(1.2_f32, Color32::from_rgb(245, 156, 72)));
+            painter.circle_filled(c, r * 0.3, Color32::from_rgb(245, 156, 72));
+        }
+        ItemId::ModularFrame => draw_frame(Color32::from_rgb(182, 198, 220), false),
+        ItemId::HeavyModularFrame => draw_frame(Color32::from_rgb(132, 148, 172), true),
+        ItemId::FusedModularFrame => draw_frame(Color32::from_rgb(245, 204, 96), true),
+        ItemId::SmartPlating => draw_plate(Color32::from_rgb(232, 142, 64), true),
+        ItemId::HeatSink => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.5, r * 1.35));
+            painter.rect(b, Rounding::same(2.0), Color32::from_rgb(196, 134, 82), Stroke::new(1.0_f32, dark));
+            for dx in [-0.35_f32, 0.0, 0.35] {
+                painter.line_segment(
+                    [Pos2::new(c.x + dx * r, b.min.y + 1.5), Pos2::new(c.x + dx * r, b.max.y - 1.5)],
+                    Stroke::new(1.2_f32, Color32::from_rgb(232, 240, 248)),
+                );
+            }
+        }
+        ItemId::CoolingSystem => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.5, r * 1.35));
+            painter.rect(b, Rounding::same(2.5), Color32::from_rgb(56, 168, 204), Stroke::new(1.2_f32, Color32::from_rgb(195, 240, 255)));
+            painter.circle_stroke(c, r * 0.36, Stroke::new(1.4_f32, Color32::WHITE));
+        }
+        ItemId::Battery => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.25, r * 1.5));
+            painter.rect(b, Rounding::same(2.0), Color32::from_rgb(84, 196, 126), Stroke::new(1.1_f32, Color32::WHITE));
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.25, c.y), Pos2::new(c.x + r * 0.25, c.y)],
+                Stroke::new(1.6_f32, Color32::from_rgb(255, 232, 110)),
+            );
+        }
+
+        // Electronics
+        ItemId::CircuitBoard => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.55, r * 1.25));
+            painter.rect(b, Rounding::same(1.5), Color32::from_rgb(46, 148, 86), Stroke::new(1.0_f32, Color32::from_rgb(232, 196, 84)));
+            painter.circle_filled(Pos2::new(c.x - r * 0.25, c.y), r * 0.2, Color32::from_rgb(30, 36, 46));
+        }
+        ItemId::AILimiter => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.4, r * 1.4));
+            painter.rect(b, Rounding::same(2.0), Color32::from_rgb(46, 148, 86), Stroke::new(1.4_f32, Color32::from_rgb(242, 204, 72)));
+            painter.circle_filled(c, r * 0.32, Color32::from_rgb(242, 204, 72));
+        }
+        ItemId::ElectromagneticControlRod => {
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.65, c.y + r * 0.65), Pos2::new(c.x + r * 0.65, c.y - r * 0.65)],
+                Stroke::new((r * 0.42).max(2.4), Color32::from_rgb(88, 196, 245)),
+            );
+        }
+        ItemId::AutomatedWiring => draw_coil(Color32::from_rgb(138, 214, 152)),
+        ItemId::Computer => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.55, r * 1.35));
+            painter.rect(b, Rounding::same(2.0), Color32::from_rgb(206, 202, 188), Stroke::new(1.0_f32, dark));
+            let scr = Rect::from_center_size(Pos2::new(c.x, c.y - r * 0.12), Vec2::new(r * 1.05, r * 0.68));
+            painter.rect_filled(scr, Rounding::same(1.0), Color32::from_rgb(46, 178, 196));
+        }
+        ItemId::HighSpeedConnector => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.5, r * 1.15));
+            painter.rect(b, Rounding::same(2.0), Color32::from_rgb(235, 196, 68), Stroke::new(1.0_f32, dark));
+        }
+        ItemId::Supercomputer => {
+            let b = Rect::from_center_size(c, Vec2::new(r * 1.55, r * 1.45));
+            painter.rect(b, Rounding::same(2.0), Color32::from_rgb(66, 78, 98), Stroke::new(1.2_f32, Color32::from_rgb(250, 154, 72)));
+            let scr = Rect::from_center_size(Pos2::new(c.x, c.y - r * 0.12), Vec2::new(r * 1.0, r * 0.62));
+            painter.rect_filled(scr, Rounding::same(1.0), Color32::from_rgb(92, 224, 250));
+        }
+        ItemId::CrystalOscillator => draw_crystal(Color32::from_rgb(198, 138, 245), Color32::from_rgb(245, 220, 255)),
+
+        // Late-Game
+        ItemId::Diamonds => draw_crystal(Color32::from_rgb(168, 232, 255), Color32::WHITE),
+        ItemId::TimeCrystal => draw_crystal(Color32::from_rgb(122, 186, 255), Color32::from_rgb(235, 248, 255)),
+        ItemId::DarkMatterCrystal => draw_crystal(Color32::from_rgb(142, 62, 218), Color32::from_rgb(232, 152, 255)),
+        ItemId::NuclearPasta => {
+            painter.circle_filled(c, r * 0.72, Color32::from_rgb(238, 156, 76));
+            painter.circle_stroke(c, r * 0.78, Stroke::new(1.3_f32, Color32::from_rgb(255, 232, 152)));
+        }
+        ItemId::SuperpositionOscillator | ItemId::NeuralQuantumProcessor | ItemId::AIExpansionServer => {
+            painter.circle_stroke(c, r * 0.74, Stroke::new(1.6_f32, Color32::from_rgb(84, 218, 250)));
+            painter.circle_filled(c, r * 0.36, Color32::from_rgb(210, 128, 255));
+        }
+
+        // Raw ores fallback
+        _ => {
+            painter.circle_filled(c, r * 0.65, Color32::from_rgb(196, 158, 114));
+            painter.circle_stroke(c, r * 0.65, Stroke::new(1.0_f32, dark));
+        }
+    }
 }
 
 fn apply_ficsit_theme(ctx: &egui::Context) {
