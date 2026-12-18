@@ -4,26 +4,32 @@ An ultralight desktop CAD blueprint planner and factory auto-optimizer built in 
 
 ## Features
 - **True `8×8 m` Foundation Grid**: Each `F(x, y)` cell matches one in-game foundation, with a `2 m` sub-grid when zoomed in and configurable snap (`1m / 2m / 4m / 8m`).
-- **Satisfactory 1.0 Building Footprints & Recipes**: `Miner Mk.1`, `Smelter`, `Foundry`, `Constructor`, `Assembler`, `Splitter`, `Merger`, `Storage Container`, `Biomass Burner`, and `Power Pole Mk.1` with green input and orange output ports.
-- **Orthogonal A\* Belt Router**:
-  - Clicking any input or output port starts a belt immediately (using the selected belt tier, `Mk.1` by default).
-  - Enforces a straight `>= 1 m` stub out of machine ports before turning.
-  - Prevents belts from clipping through machines and avoids overlapping belts unless a bridge crossing makes the layout significantly more compact.
-- **Factory Auto-Optimizer**:
-  - Choose one or multiple target outputs (`/min`), allowed buildings, node purity, max belt tier, symmetric underclocking for minimum MW power draw, and **prioritized Overclocking (Power Shards)** (assigning shards to resource Miners first, capped by max belt, then production machines).
-  - Automatically computes machine counts, clock percentages, splitters/mergers, foundations, belts, and generates a clean non-overlapping layout.
-- **Inspector, Net Item Balance & Total BOM** in real time.
+- **Full Satisfactory 1.0 Buildings & Recipes**:
+  - **Extraction**: `Miner Mk.1 / Mk.2 / Mk.3`, `Water Extractor`, `Oil Extractor`, `Resource Well Pressurizer`, `Resource Well Extractor`.
+  - **Production**: `Smelter`, `Foundry`, `Constructor`, `Assembler`, `Manufacturer`, `Packager`, `Refinery`, `Blender`, `Particle Accelerator`, `Converter`, `Quantum Encoder`.
+  - **Belt & Pipe Logistics**: `Conveyor Splitter`, `Conveyor Merger`, `Storage Container`, `Industrial Storage Container`, `Pipeline Junction Cross`, `Pipeline Pump Mk.1 / Mk.2`, `Fluid Buffer`, `Industrial Fluid Buffer`, plus `Biomass Burner` and `Power Pole Mk.1`.
+- **Conveyor Belts (`Mk.1`–`Mk.6`) & Pipelines (`Mk.1` / `Mk.2`)**:
+  - Distinct visual styles: solid belts with tier chevrons (`>`–`>>>`) and metallic tubular pipes with specular sheen, flange rings, and hollow ring flange ports.
+  - Clicking any belt or pipe port starts routing immediately with a straight `>= 1 m` stub before turning.
+  - **Wokwi-style live editing**: moving or rotating buildings keeps connected belts & pipes attached, drag any segment to slide, double-click to add a bend, or drag endpoints to reconnect.
+  - Optional strict **0-overlap planar mode** (uncheck *Allow conveyor/pipe overlap & bridges*) to force flat non-crossing layouts.
+- **Factory Auto-Optimizer & Searchable Material Picker**:
+  - Searchable, category-filtered **Target Material Picker** with **official Satisfactory 1.0 icons** (downloaded on demand in the background and cached locally in `icons/` next to the `.exe`).
+  - Supports multi-target outputs (`/min` and `m³/min`), allowed buildings, node purity, max belt & pipe tiers, symmetric underclocking for minimum MW power draw, and **prioritized Overclocking (Power Shards)**.
+  - Automatically computes machine counts, clock percentages, splitters/mergers/junctions, foundations, belts, pipes, and generates a clean layout.
+- **Inspector, Material Consumption, Net Balance & Total BOM** in real time.
 - **Portable JSON Blueprints** saved in `blueprints/` next to the executable.
 - **Built-in Update Checker**: Checks GitHub Releases in the background on startup and displays a popup when a newer portable release is available.
 
 ## Keyboard Shortcuts
-- `V`: Select / Move buildings
+- `V`: Select / Move buildings / Edit belts & pipes
 - `F`: Paint or erase `8×8 m` foundations (left-click places, right-click erases)
 - `B`: Place building (right-click or `R` rotates 90°)
 - `C`: Route conveyor belt (left-click adds waypoint / snaps to port; right-click finishes)
+- `P`: Route pipeline (left-click adds waypoint / snaps to fluid port; right-click finishes)
 - `R`: Rotate selected building or placement preview by 90°
-- `Del` / `Backspace`: Delete selected building or belt
-- `Esc`: Cancel current belt/placement and return to **Select**
+- `Del` / `Backspace`: Delete selected building, belt, or pipe
+- `Esc`: Cancel current conduit/placement or close picker and return to **Select**
 - **Mouse Wheel**: Zoom toward cursor
 - **Middle Mouse Drag** (or Right Mouse Drag in Select/Build): Pan camera
 
