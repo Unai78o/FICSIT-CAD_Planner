@@ -90,13 +90,49 @@ pub fn blueprint_clipping_belts(bp: &crate::blueprint::Blueprint) -> Vec<(u64, u
     hits
 }
 
+#[allow(dead_code)]
+pub fn blueprint_clipping_pipes(bp: &crate::blueprint::Blueprint) -> Vec<(u64, u64)> {
+    let mut hits = Vec::new();
+    for pipe in &bp.pipes {
+        for win in pipe.points.windows(2) {
+            for bld in &bp.buildings {
+                if segment_clips_building(win[0], win[1], bld) {
+                    hits.push((pipe.id, bld.id));
+                }
+            }
+        }
+    }
+    hits
+}
+
 /// Detects perpendicular crossings between distinct belts to highlight bridges on the canvas.
+#[allow(dead_code)]
 pub fn find_belt_crossings(belts: &[BeltSegment]) -> Vec<[f32; 2]> {
+    let paths: Vec<&[[f32; 2]]> = belts.iter().map(|b| b.points.as_slice()).collect();
+    find_path_crossings(&paths)
+}
+
+/// Detects perpendicular crossings across all belts and pipes together.
+pub fn find_conduit_crossings(
+    belts: &[BeltSegment],
+    pipes: &[crate::blueprint::PipeSegment],
+) -> Vec<[f32; 2]> {
+    let mut paths: Vec<&[[f32; 2]]> = Vec::with_capacity(belts.len() + pipes.len());
+    for b in belts {
+        paths.push(b.points.as_slice());
+    }
+    for p in pipes {
+        paths.push(p.points.as_slice());
+    }
+    find_path_crossings(&paths)
+}
+
+fn find_path_crossings(paths: &[&[[f32; 2]]]) -> Vec<[f32; 2]> {
     let mut crossings = Vec::new();
-    for i in 0..belts.len() {
-        for j in (i + 1)..belts.len() {
-            for w1 in belts[i].points.windows(2) {
-                for w2 in belts[j].points.windows(2) {
+    for i in 0..paths.len() {
+        for j in (i + 1)..paths.len() {
+            for w1 in paths[i].windows(2) {
+                for w2 in paths[j].windows(2) {
                     if let Some(pt) = orthogonal_crossing(w1[0], w1[1], w2[0], w2[1]) {
                         crossings.push(pt);
                     }
@@ -108,12 +144,33 @@ pub fn find_belt_crossings(belts: &[BeltSegment]) -> Vec<[f32; 2]> {
 }
 
 /// Detects collinear overlaps (> 0.3m on the same line) between distinct belts.
+#[allow(dead_code)]
 pub fn find_collinear_belt_overlaps(belts: &[BeltSegment]) -> Vec<([f32; 2], [f32; 2])> {
+    let paths: Vec<&[[f32; 2]]> = belts.iter().map(|b| b.points.as_slice()).collect();
+    find_path_collinear_overlaps(&paths)
+}
+
+/// Detects collinear overlaps (> 0.3m on the same line) across all belts and pipes together.
+pub fn find_conduit_collinear_overlaps(
+    belts: &[BeltSegment],
+    pipes: &[crate::blueprint::PipeSegment],
+) -> Vec<([f32; 2], [f32; 2])> {
+    let mut paths: Vec<&[[f32; 2]]> = Vec::with_capacity(belts.len() + pipes.len());
+    for b in belts {
+        paths.push(b.points.as_slice());
+    }
+    for p in pipes {
+        paths.push(p.points.as_slice());
+    }
+    find_path_collinear_overlaps(&paths)
+}
+
+fn find_path_collinear_overlaps(paths: &[&[[f32; 2]]]) -> Vec<([f32; 2], [f32; 2])> {
     let mut overlaps = Vec::new();
-    for i in 0..belts.len() {
-        for j in (i + 1)..belts.len() {
-            for w1 in belts[i].points.windows(2) {
-                for w2 in belts[j].points.windows(2) {
+    for i in 0..paths.len() {
+        for j in (i + 1)..paths.len() {
+            for w1 in paths[i].windows(2) {
+                for w2 in paths[j].windows(2) {
                     let a = w1[0];
                     let b = w1[1];
                     let c = w2[0];
@@ -272,11 +329,11 @@ impl PartialOrd for AStarNode {
     }
 }
 
-fn segment_touches_existing_belts(a: [f32; 2], b: [f32; 2], belts: &[BeltSegment]) -> bool {
+fn segment_touches_existing_paths(a: [f32; 2], b: [f32; 2], paths: &[&[[f32; 2]]]) -> bool {
     let a_horz = (a[1] - b[1]).abs() < 0.1;
     let a_vert = (a[0] - b[0]).abs() < 0.1;
-    for belt in belts {
-        for win in belt.points.windows(2) {
+    for path in paths {
+        for win in path.windows(2) {
             if orthogonal_crossing(a, b, win[0], win[1]).is_some() {
                 return true;
             }
@@ -333,6 +390,25 @@ fn segment_touches_reserved(
     false
 }
 
+pub fn route_conduit(
+    start: PortAnchor,
+    end: PortAnchor,
+    buildings: &[PlacedBuilding],
+    existing_paths: &[&[[f32; 2]]],
+    allow_overlap: bool,
+) -> Vec<[f32; 2]> {
+    let empty = HashSet::new();
+    route_conduit_with_reservations(
+        start,
+        end,
+        buildings,
+        existing_paths,
+        &empty,
+        allow_overlap,
+    )
+}
+
+#[allow(dead_code)]
 pub fn route_belt(
     start: PortAnchor,
     end: PortAnchor,
@@ -351,10 +427,6 @@ pub fn route_belt(
     )
 }
 
-/// Routes an orthogonal belt between `start` and `end`, avoiding machine clipping,
-/// preserving reserved port stubs, and enforcing >= 1m straight stubs at ports.
-/// When `allow_belt_overlap` is false, avoids crossing or overlapping existing belts
-/// unless topologically impossible in 2D.
 pub fn route_belt_with_reservations(
     start: PortAnchor,
     end: PortAnchor,
@@ -362,6 +434,29 @@ pub fn route_belt_with_reservations(
     existing_belts: &[BeltSegment],
     reserved_cells: &HashSet<(i32, i32)>,
     allow_belt_overlap: bool,
+) -> Vec<[f32; 2]> {
+    let paths: Vec<&[[f32; 2]]> = existing_belts.iter().map(|b| b.points.as_slice()).collect();
+    route_conduit_with_reservations(
+        start,
+        end,
+        buildings,
+        &paths,
+        reserved_cells,
+        allow_belt_overlap,
+    )
+}
+
+/// Routes an orthogonal belt or pipe between `start` and `end`, avoiding machine clipping,
+/// preserving reserved port stubs, and enforcing >= 1m straight stubs at ports.
+/// When `allow_overlap` is false, avoids crossing or overlapping existing conduits
+/// unless topologically impossible in 2D.
+pub fn route_conduit_with_reservations(
+    start: PortAnchor,
+    end: PortAnchor,
+    buildings: &[PlacedBuilding],
+    existing_paths: &[&[[f32; 2]]],
+    reserved_cells: &HashSet<(i32, i32)>,
+    allow_overlap: bool,
 ) -> Vec<[f32; 2]> {
     let start_stub = compute_stub(start, buildings);
     let end_stub = compute_stub(end, buildings);
@@ -396,7 +491,7 @@ pub fn route_belt_with_reservations(
             if start_ok
                 && end_ok
                 && !any_segment_clips_buildings(start.pos, end.pos, buildings)
-                && !segment_touches_existing_belts(start.pos, end.pos, existing_belts)
+                && !segment_touches_existing_paths(start.pos, end.pos, existing_paths)
                 && !segment_touches_reserved(start.pos, end.pos, reserved_cells, &own_exempt)
             {
                 return vec![start.pos, end.pos];
@@ -415,9 +510,9 @@ pub fn route_belt_with_reservations(
         min_y = min_y.min(by0.floor() as i32);
         max_y = max_y.max(by1.ceil() as i32);
     }
-    if !allow_belt_overlap {
-        for belt in existing_belts {
-            for p in &belt.points {
+    if !allow_overlap {
+        for path in existing_paths {
+            for p in *path {
                 min_x = min_x.min(p[0].floor() as i32);
                 max_x = max_x.max(p[0].ceil() as i32);
                 min_y = min_y.min(p[1].floor() as i32);
@@ -426,12 +521,12 @@ pub fn route_belt_with_reservations(
         }
     }
 
-    let pad = if allow_belt_overlap { 14 } else { 36 };
+    let pad = if allow_overlap { 14 } else { 36 };
     let bounds = [min_x - pad, max_x + pad, min_y - pad, max_y + pad];
-    let grid = FlatGrid::new(bounds, buildings, existing_belts, reserved_cells, &own_exempt);
+    let grid = FlatGrid::new(bounds, buildings, existing_paths, reserved_cells, &own_exempt);
     let start_dir_idx = start.dir.and_then(dir_to_idx).unwrap_or(4);
 
-    let grid_path = if allow_belt_overlap {
+    let grid_path = if allow_overlap {
         run_astar(&grid, sx, sy, gx, gy, start_dir_idx, buildings, false, false)
     } else {
         run_astar(&grid, sx, sy, gx, gy, start_dir_idx, buildings, true, true).or_else(|| {
@@ -486,7 +581,7 @@ impl FlatGrid {
     fn new(
         bounds: [i32; 4],
         buildings: &[PlacedBuilding],
-        existing_belts: &[BeltSegment],
+        existing_paths: &[&[[f32; 2]]],
         reserved_cells: &HashSet<(i32, i32)>,
         own_exempt: &HashSet<(i32, i32)>,
     ) -> Self {
@@ -532,8 +627,8 @@ impl FlatGrid {
             }
         }
 
-        for belt in existing_belts {
-            for win in belt.points.windows(2) {
+        for path in existing_paths {
+            for win in path.windows(2) {
                 let a = win[0];
                 let b = win[1];
                 let horz = (a[1] - b[1]).abs() < 0.25;

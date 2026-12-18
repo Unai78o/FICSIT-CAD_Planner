@@ -1,6 +1,6 @@
 use crate::game_data::{
     add_foundation_cost, power_at_clock, power_shards_for_clock, recipe_by_id, BeltTier,
-    BuildingKind, ItemId, NodePurity, PortKind, RecipeId, FOUNDATION_SIZE_M,
+    BuildingKind, ItemId, NodePurity, PipeTier, PortKind, PortMedium, RecipeId, FOUNDATION_SIZE_M,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -68,6 +68,7 @@ pub struct PlacedBuilding {
 #[derive(Debug, Clone, Copy)]
 pub struct WorldPort {
     pub kind: PortKind,
+    pub medium: PortMedium,
     pub x: f32,
     pub y: f32,
     pub dir_x: f32,
@@ -100,6 +101,7 @@ impl PlacedBuilding {
                 let (dx, dy) = self.rotation.rotate_vec(p.dir_x, p.dir_y);
                 WorldPort {
                     kind: p.kind,
+                    medium: p.medium,
                     x: self.x + rx,
                     y: self.y + ry,
                     dir_x: dx,
@@ -114,12 +116,9 @@ impl PlacedBuilding {
     }
 
     pub fn purity_multiplier(&self) -> f32 {
-        if self.kind == BuildingKind::MinerMk1 {
-            match self.node_purity.unwrap_or(NodePurity::Normal) {
-                NodePurity::Impure => 0.5,
-                NodePurity::Normal => 1.0,
-                NodePurity::Pure => 2.0,
-            }
+        if self.kind.uses_node_purity() {
+            self.node_purity.unwrap_or(NodePurity::Normal).multiplier()
+                * self.kind.miner_tier_multiplier()
         } else {
             1.0
         }
@@ -142,11 +141,28 @@ pub struct BeltSegment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipeSegment {
+    pub id: u64,
+    pub tier: PipeTier,
+    pub points: Vec<[f32; 2]>,
+    pub from_building: Option<u64>,
+    #[serde(default)]
+    pub from_port_idx: Option<usize>,
+    pub to_building: Option<u64>,
+    #[serde(default)]
+    pub to_port_idx: Option<usize>,
+    pub rate_per_min: Option<f32>,
+    pub fluid: Option<ItemId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Blueprint {
     pub name: String,
     pub foundations: HashSet<(i32, i32)>,
     pub buildings: Vec<PlacedBuilding>,
     pub belts: Vec<BeltSegment>,
+    #[serde(default)]
+    pub pipes: Vec<PipeSegment>,
     pub next_id: u64,
 }
 
@@ -163,6 +179,7 @@ impl Blueprint {
             foundations: HashSet::new(),
             buildings: Vec::new(),
             belts: Vec::new(),
+            pipes: Vec::new(),
             next_id: 1,
         }
     }
@@ -230,10 +247,24 @@ impl Blueprint {
                 belt.to_port_idx = None;
             }
         }
+        for pipe in &mut self.pipes {
+            if pipe.from_building == Some(id) {
+                pipe.from_building = None;
+                pipe.from_port_idx = None;
+            }
+            if pipe.to_building == Some(id) {
+                pipe.to_building = None;
+                pipe.to_port_idx = None;
+            }
+        }
     }
 
     pub fn remove_belt(&mut self, id: u64) {
         self.belts.retain(|b| b.id != id);
+    }
+
+    pub fn remove_pipe(&mut self, id: u64) {
+        self.pipes.retain(|p| p.id != id);
     }
 
     pub fn find_port_index(
@@ -242,7 +273,23 @@ impl Blueprint {
         pos: [f32; 2],
         expected_kind: Option<PortKind>,
     ) -> Option<usize> {
-        find_port_index_in(&self.buildings, building_id, pos, expected_kind)
+        find_port_index_in(&self.buildings, building_id, pos, expected_kind, None)
+    }
+
+    pub fn find_port_index_with_medium(
+        &self,
+        building_id: u64,
+        pos: [f32; 2],
+        expected_kind: Option<PortKind>,
+        expected_medium: Option<PortMedium>,
+    ) -> Option<usize> {
+        find_port_index_in(
+            &self.buildings,
+            building_id,
+            pos,
+            expected_kind,
+            expected_medium,
+        )
     }
 
     pub fn get_world_port(&self, building_id: u64, port_idx: usize) -> Option<WorldPort> {
@@ -254,23 +301,67 @@ impl Blueprint {
             if let (Some(bid), None, Some(&first)) =
                 (belt.from_building, belt.from_port_idx, belt.points.first())
             {
-                belt.from_port_idx =
-                    find_port_index_in(&self.buildings, bid, first, Some(PortKind::Output))
-                        .or_else(|| find_port_index_in(&self.buildings, bid, first, None));
+                belt.from_port_idx = find_port_index_in(
+                    &self.buildings,
+                    bid,
+                    first,
+                    Some(PortKind::Output),
+                    Some(PortMedium::Belt),
+                )
+                .or_else(|| {
+                    find_port_index_in(&self.buildings, bid, first, None, Some(PortMedium::Belt))
+                });
             }
             if let (Some(bid), None, Some(&last)) =
                 (belt.to_building, belt.to_port_idx, belt.points.last())
             {
-                belt.to_port_idx =
-                    find_port_index_in(&self.buildings, bid, last, Some(PortKind::Input))
-                        .or_else(|| find_port_index_in(&self.buildings, bid, last, None));
+                belt.to_port_idx = find_port_index_in(
+                    &self.buildings,
+                    bid,
+                    last,
+                    Some(PortKind::Input),
+                    Some(PortMedium::Belt),
+                )
+                .or_else(|| {
+                    find_port_index_in(&self.buildings, bid, last, None, Some(PortMedium::Belt))
+                });
+            }
+        }
+        for pipe in &mut self.pipes {
+            if let (Some(bid), None, Some(&first)) =
+                (pipe.from_building, pipe.from_port_idx, pipe.points.first())
+            {
+                pipe.from_port_idx = find_port_index_in(
+                    &self.buildings,
+                    bid,
+                    first,
+                    Some(PortKind::Output),
+                    Some(PortMedium::Pipe),
+                )
+                .or_else(|| {
+                    find_port_index_in(&self.buildings, bid, first, None, Some(PortMedium::Pipe))
+                });
+            }
+            if let (Some(bid), None, Some(&last)) =
+                (pipe.to_building, pipe.to_port_idx, pipe.points.last())
+            {
+                pipe.to_port_idx = find_port_index_in(
+                    &self.buildings,
+                    bid,
+                    last,
+                    Some(PortKind::Input),
+                    Some(PortMedium::Pipe),
+                )
+                .or_else(|| {
+                    find_port_index_in(&self.buildings, bid, last, None, Some(PortMedium::Pipe))
+                });
             }
         }
     }
 
     pub fn reroute_connected_belts(&mut self, building_id: u64, allow_belt_overlap: bool) {
         self.repair_belt_port_links();
-        let affected_indices: Vec<usize> = self
+        let affected_belt_indices: Vec<usize> = self
             .belts
             .iter()
             .enumerate()
@@ -280,66 +371,104 @@ impl Blueprint {
             .map(|(i, _)| i)
             .collect();
 
-        for idx in affected_indices {
+        for idx in affected_belt_indices {
             let belt_id = self.belts[idx].id;
             let from_building = self.belts[idx].from_building;
             let from_port_idx = self.belts[idx].from_port_idx;
             let to_building = self.belts[idx].to_building;
             let to_port_idx = self.belts[idx].to_port_idx;
 
-            let start_anchor = match (from_building, from_port_idx) {
-                (Some(bid), Some(pidx)) => {
-                    if let Some(wp) = get_world_port_in(&self.buildings, bid, pidx) {
-                        crate::router::PortAnchor::directed([wp.x, wp.y], [wp.dir_x, wp.dir_y])
-                    } else if let Some(&first) = self.belts[idx].points.first() {
-                        crate::router::PortAnchor::free(first)
-                    } else {
-                        continue;
-                    }
-                }
-                _ => {
-                    if let Some(&first) = self.belts[idx].points.first() {
-                        crate::router::PortAnchor::free(first)
-                    } else {
-                        continue;
-                    }
-                }
+            let Some(start_anchor) = resolve_conduit_anchor(
+                &self.buildings,
+                from_building,
+                from_port_idx,
+                self.belts[idx].points.first().copied(),
+            ) else {
+                continue;
+            };
+            let Some(end_anchor) = resolve_conduit_anchor(
+                &self.buildings,
+                to_building,
+                to_port_idx,
+                self.belts[idx].points.last().copied(),
+            ) else {
+                continue;
             };
 
-            let end_anchor = match (to_building, to_port_idx) {
-                (Some(bid), Some(pidx)) => {
-                    if let Some(wp) = get_world_port_in(&self.buildings, bid, pidx) {
-                        crate::router::PortAnchor::directed([wp.x, wp.y], [wp.dir_x, wp.dir_y])
-                    } else if let Some(&last) = self.belts[idx].points.last() {
-                        crate::router::PortAnchor::free(last)
-                    } else {
-                        continue;
-                    }
-                }
-                _ => {
-                    if let Some(&last) = self.belts[idx].points.last() {
-                        crate::router::PortAnchor::free(last)
-                    } else {
-                        continue;
-                    }
-                }
-            };
-
-            let other_belts: Vec<BeltSegment> = self
+            let other_paths: Vec<Vec<[f32; 2]>> = self
                 .belts
                 .iter()
                 .filter(|b| b.id != belt_id)
-                .cloned()
+                .map(|b| b.points.clone())
+                .chain(self.pipes.iter().map(|p| p.points.clone()))
                 .collect();
+            let path_refs: Vec<&[[f32; 2]]> = other_paths.iter().map(|v| v.as_slice()).collect();
 
-            let new_points = crate::router::route_belt(
+            let new_points = crate::router::route_conduit(
                 start_anchor,
                 end_anchor,
                 &self.buildings,
-                &other_belts,
+                &path_refs,
                 allow_belt_overlap,
             );
             self.belts[idx].points = new_points;
+        }
+
+        let affected_pipe_indices: Vec<usize> = self
+            .pipes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.from_building == Some(building_id) || p.to_building == Some(building_id)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        for idx in affected_pipe_indices {
+            let pipe_id = self.pipes[idx].id;
+            let from_building = self.pipes[idx].from_building;
+            let from_port_idx = self.pipes[idx].from_port_idx;
+            let to_building = self.pipes[idx].to_building;
+            let to_port_idx = self.pipes[idx].to_port_idx;
+
+            let Some(start_anchor) = resolve_conduit_anchor(
+                &self.buildings,
+                from_building,
+                from_port_idx,
+                self.pipes[idx].points.first().copied(),
+            ) else {
+                continue;
+            };
+            let Some(end_anchor) = resolve_conduit_anchor(
+                &self.buildings,
+                to_building,
+                to_port_idx,
+                self.pipes[idx].points.last().copied(),
+            ) else {
+                continue;
+            };
+
+            let other_paths: Vec<Vec<[f32; 2]>> = self
+                .belts
+                .iter()
+                .map(|b| b.points.clone())
+                .chain(
+                    self.pipes
+                        .iter()
+                        .filter(|p| p.id != pipe_id)
+                        .map(|p| p.points.clone()),
+                )
+                .collect();
+            let path_refs: Vec<&[[f32; 2]]> = other_paths.iter().map(|v| v.as_slice()).collect();
+
+            let new_points = crate::router::route_conduit(
+                start_anchor,
+                end_anchor,
+                &self.buildings,
+                &path_refs,
+                allow_belt_overlap,
+            );
+            self.pipes[idx].points = new_points;
         }
     }
 
@@ -368,6 +497,15 @@ impl Blueprint {
         }
         for belt in &self.belts {
             for p in &belt.points {
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
+                any = true;
+            }
+        }
+        for pipe in &self.pipes {
+            for p in &pipe.points {
                 min_x = min_x.min(p[0]);
                 min_y = min_y.min(p[1]);
                 max_x = max_x.max(p[0]);
@@ -420,6 +558,28 @@ impl Blueprint {
                 let out_amt = out_rate * scale;
                 *item_production.entry(out_item).or_insert(0.0) += out_amt;
                 *item_balance.entry(out_item).or_insert(0.0) += out_amt;
+                if let Some((byp_item, byp_rate)) = rec.byproduct {
+                    let byp_amt = byp_rate * scale;
+                    *item_production.entry(byp_item).or_insert(0.0) += byp_amt;
+                    *item_balance.entry(byp_item).or_insert(0.0) += byp_amt;
+                }
+            }
+        }
+
+        for pipe in &self.pipes {
+            let mut len_m = 0.0_f32;
+            for win in pipe.points.windows(2) {
+                len_m += ((win[1][0] - win[0][0]).powi(2) + (win[1][1] - win[0][1]).powi(2)).sqrt();
+            }
+            let units = (len_m / 4.0).ceil().max(1.0) as u32;
+            match pipe.tier {
+                PipeTier::Mk1 => {
+                    *bom.entry("Copper Sheet".to_string()).or_insert(0) += units;
+                }
+                PipeTier::Mk2 => {
+                    *bom.entry("Copper Sheet".to_string()).or_insert(0) += units * 2;
+                    *bom.entry("Plastic".to_string()).or_insert(0) += units;
+                }
             }
         }
 
@@ -429,6 +589,7 @@ impl Blueprint {
             foundation_count: self.foundations.len(),
             building_count: self.buildings.len(),
             belt_count: self.belts.len(),
+            pipe_count: self.pipes.len(),
             consumed_mw,
             generated_mw,
             building_counts,
@@ -445,6 +606,7 @@ pub struct BlueprintStats {
     pub foundation_count: usize,
     pub building_count: usize,
     pub belt_count: usize,
+    pub pipe_count: usize,
     pub consumed_mw: f32,
     pub generated_mw: f32,
     pub building_counts: BTreeMap<BuildingKind, u32>,
@@ -509,17 +671,42 @@ pub fn list_saved_blueprints() -> Vec<PathBuf> {
     files
 }
 
+fn resolve_conduit_anchor(
+    buildings: &[PlacedBuilding],
+    building_id: Option<u64>,
+    port_idx: Option<usize>,
+    fallback_pt: Option<[f32; 2]>,
+) -> Option<crate::router::PortAnchor> {
+    if let (Some(bid), Some(pidx)) = (building_id, port_idx) {
+        if let Some(wp) = get_world_port_in(buildings, bid, pidx) {
+            return Some(crate::router::PortAnchor::directed(
+                [wp.x, wp.y],
+                [wp.dir_x, wp.dir_y],
+            ));
+        }
+    }
+    fallback_pt.map(crate::router::PortAnchor::free)
+}
+
 fn find_port_index_in(
     buildings: &[PlacedBuilding],
     building_id: u64,
     pos: [f32; 2],
     expected_kind: Option<PortKind>,
+    expected_medium: Option<PortMedium>,
 ) -> Option<usize> {
     let b = buildings.iter().find(|b| b.id == building_id)?;
     let mut best: Option<(usize, f32)> = None;
     for (idx, p) in b.world_ports().into_iter().enumerate() {
-        if expected_kind.map_or(false, |k| p.kind != k) {
-            continue;
+        if let Some(m) = expected_medium {
+            if p.medium != m {
+                continue;
+            }
+        }
+        if let Some(k) = expected_kind {
+            if p.kind != k && p.kind != PortKind::Bidirectional {
+                continue;
+            }
         }
         let d = ((p.x - pos[0]).powi(2) + (p.y - pos[1]).powi(2)).sqrt();
         if d <= 1.5 && best.map_or(true, |(_, bd)| d < bd) {
@@ -670,6 +857,75 @@ mod tests {
         assert!(
             (last[0] - moved_in.x).abs() < 0.05 && (last[1] - moved_in.y).abs() < 0.05,
             "Belt end {:?} did not stay attached to moved/rotated port {:?}",
+            last,
+            [moved_in.x, moved_in.y]
+        );
+    }
+
+    #[test]
+    fn test_moving_and_rotating_building_keeps_pipes_attached() {
+        let mut bp = Blueprint::new_starter();
+        let oil_id = bp.alloc_id();
+        bp.buildings.push(PlacedBuilding {
+            id: oil_id,
+            kind: BuildingKind::OilExtractor,
+            x: 12.0,
+            y: 12.0,
+            rotation: Rotation::Deg0,
+            recipe: Some(RecipeId::ExtractCrudeOil),
+            clock_pct: 100.0,
+            node_purity: Some(NodePurity::Normal),
+        });
+        let ref_id = bp.alloc_id();
+        bp.buildings.push(PlacedBuilding {
+            id: ref_id,
+            kind: BuildingKind::Refinery,
+            x: 12.0,
+            y: 42.0,
+            rotation: Rotation::Deg0,
+            recipe: Some(RecipeId::Plastic),
+            clock_pct: 100.0,
+            node_purity: None,
+        });
+
+        let oil_out = bp.get_world_port(oil_id, 0).expect("oil output pipe");
+        let ref_in = bp.get_world_port(ref_id, 1).expect("refinery pipe input");
+        assert_eq!(oil_out.medium, PortMedium::Pipe);
+        assert_eq!(ref_in.medium, PortMedium::Pipe);
+
+        let pipe_id = bp.alloc_id();
+        let pts = crate::router::route_conduit(
+            crate::router::PortAnchor::directed([oil_out.x, oil_out.y], [oil_out.dir_x, oil_out.dir_y]),
+            crate::router::PortAnchor::directed([ref_in.x, ref_in.y], [ref_in.dir_x, ref_in.dir_y]),
+            &bp.buildings,
+            &[],
+            false,
+        );
+        bp.pipes.push(PipeSegment {
+            id: pipe_id,
+            tier: PipeTier::Mk1,
+            points: pts,
+            from_building: Some(oil_id),
+            from_port_idx: Some(0),
+            to_building: Some(ref_id),
+            to_port_idx: Some(1),
+            rate_per_min: Some(30.0),
+            fluid: Some(ItemId::CrudeOil),
+        });
+
+        if let Some(r) = bp.buildings.iter_mut().find(|b| b.id == ref_id) {
+            r.x = 28.0;
+            r.y = 44.0;
+            r.rotation = Rotation::Deg270;
+        }
+        bp.reroute_connected_belts(ref_id, false);
+
+        let moved_in = bp.get_world_port(ref_id, 1).expect("moved refinery pipe input");
+        let pipe = bp.pipes.iter().find(|p| p.id == pipe_id).unwrap();
+        let last = pipe.points.last().unwrap();
+        assert!(
+            (last[0] - moved_in.x).abs() < 0.05 && (last[1] - moved_in.y).abs() < 0.05,
+            "Pipe end {:?} did not stay attached to moved/rotated port {:?}",
             last,
             [moved_in.x, moved_in.y]
         );

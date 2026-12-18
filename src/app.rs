@@ -1,16 +1,16 @@
 use crate::blueprint::{
-    list_saved_blueprints, load_blueprint, save_blueprint, BeltSegment, Blueprint, PlacedBuilding,
-    Rotation, WorldPort,
+    list_saved_blueprints, load_blueprint, save_blueprint, BeltSegment, Blueprint, PipeSegment,
+    PlacedBuilding, Rotation, WorldPort,
 };
 use crate::game_data::{
-    recipe_by_id, recipes_for_building, BeltTier, BuildingKind, ItemId, NodePurity, PortKind,
-    FOUNDATION_SIZE_M,
+    recipe_by_id, recipes_for_building, BeltTier, BuildingKind, ItemId, NodePurity, PipeTier,
+    PortKind, PortMedium, FOUNDATION_SIZE_M,
 };
 use crate::optimizer::{
     preset_configs, solve_and_generate, OptimizationResult, OptimizerConfig,
 };
 use crate::router::{
-    find_belt_crossings, find_collinear_belt_overlaps, route_belt, slide_belt_segment,
+    find_conduit_collinear_overlaps, find_conduit_crossings, route_conduit, slide_belt_segment,
     split_belt_segment, PortAnchor,
 };
 use crate::updater::{
@@ -28,6 +28,7 @@ enum ToolMode {
     Foundation,
     Build,
     Belt,
+    Pipe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,17 +41,20 @@ enum LeftTab {
 enum Selection {
     Building(u64),
     Belt(u64),
+    Pipe(u64),
 }
 
 #[derive(Debug, Clone)]
-enum BeltDragMode {
+enum ConduitDragMode {
     SlideSegment {
-        belt_id: u64,
+        id: u64,
+        is_pipe: bool,
         orig_points: Vec<[f32; 2]>,
         orig_seg_idx: usize,
     },
     ReconnectEnd {
-        belt_id: u64,
+        id: u64,
+        is_pipe: bool,
         is_start: bool,
     },
 }
@@ -67,11 +71,17 @@ pub struct PlannerApp {
     belt_draft_from_building: Option<u64>,
     belt_draft_start_port: Option<usize>,
 
+    pipe_tier: PipeTier,
+    pipe_draft_anchors: Vec<PortAnchor>,
+    pipe_draft_from_building: Option<u64>,
+    pipe_draft_start_port: Option<usize>,
+
     selection: Option<Selection>,
     dragging_building_id: Option<u64>,
-    belt_drag_mode: Option<BeltDragMode>,
+    conduit_drag_mode: Option<ConduitDragMode>,
     drag_offset: Vec2,
     hovered_legend_tier: Option<BeltTier>,
+    hovered_legend_pipe_tier: Option<PipeTier>,
 
     // Camera: world center in meters and scale (pixels per meter)
     cam_center: Vec2,
@@ -121,11 +131,16 @@ impl PlannerApp {
             belt_draft_anchors: Vec::new(),
             belt_draft_from_building: None,
             belt_draft_start_port: None,
+            pipe_tier: PipeTier::Mk1,
+            pipe_draft_anchors: Vec::new(),
+            pipe_draft_from_building: None,
+            pipe_draft_start_port: None,
             selection: None,
             dragging_building_id: None,
-            belt_drag_mode: None,
+            conduit_drag_mode: None,
             drag_offset: Vec2::ZERO,
             hovered_legend_tier: None,
+            hovered_legend_pipe_tier: None,
             cam_center: Vec2::new(16.0, 24.0),
             px_per_m: 14.0,
             needs_center_on_first_frame: true,
@@ -184,11 +199,21 @@ impl PlannerApp {
         }
     }
 
-    fn find_port_with_index_near(&self, wx: f32, wy: f32) -> Option<(u64, usize, WorldPort)> {
-        let threshold_m = (11.0 / self.px_per_m).clamp(0.75, 2.2);
+    fn find_port_with_index_near(
+        &self,
+        wx: f32,
+        wy: f32,
+        medium_filter: Option<PortMedium>,
+    ) -> Option<(u64, usize, WorldPort)> {
+        let threshold_m = (11.0 / self.px_per_m).clamp(0.75, 2.6);
         let mut best: Option<(f32, u64, usize, WorldPort)> = None;
         for b in &self.blueprint.buildings {
             for (pidx, p) in b.world_ports().into_iter().enumerate() {
+                if let Some(m) = medium_filter {
+                    if p.medium != m {
+                        continue;
+                    }
+                }
                 let d = ((p.x - wx).powi(2) + (p.y - wy).powi(2)).sqrt();
                 if d <= threshold_m && best.as_ref().map_or(true, |(bd, _, _, _)| d < *bd) {
                     best = Some((d, b.id, pidx, p));
@@ -199,12 +224,17 @@ impl PlannerApp {
     }
 
     fn find_port_near(&self, wx: f32, wy: f32) -> Option<(u64, WorldPort)> {
-        self.find_port_with_index_near(wx, wy)
+        self.find_port_with_index_near(wx, wy, None)
             .map(|(bid, _, port)| (bid, port))
     }
 
-    fn snap_to_nearby_anchor(&self, wx: f32, wy: f32) -> (PortAnchor, Option<(u64, usize)>) {
-        if let Some((bid, pidx, port)) = self.find_port_with_index_near(wx, wy) {
+    fn snap_to_nearby_anchor(
+        &self,
+        wx: f32,
+        wy: f32,
+        medium: PortMedium,
+    ) -> (PortAnchor, Option<(u64, usize)>) {
+        if let Some((bid, pidx, port)) = self.find_port_with_index_near(wx, wy, Some(medium)) {
             (
                 PortAnchor::directed([port.x, port.y], [port.dir_x, port.dir_y]),
                 Some((bid, pidx)),
@@ -221,13 +251,20 @@ impl PlannerApp {
         if anchors.len() < 2 {
             return anchors.iter().map(|a| a.pos).collect();
         }
+        let existing_paths: Vec<&[[f32; 2]]> = self
+            .blueprint
+            .belts
+            .iter()
+            .map(|b| b.points.as_slice())
+            .chain(self.blueprint.pipes.iter().map(|p| p.points.as_slice()))
+            .collect();
         let mut combined: Vec<[f32; 2]> = Vec::new();
         for win in anchors.windows(2) {
-            let seg = route_belt(
+            let seg = route_conduit(
                 win[0],
                 win[1],
                 &self.blueprint.buildings,
-                &self.blueprint.belts,
+                &existing_paths,
                 self.opt_config.allow_belt_overlap,
             );
             for pt in seg {
@@ -246,6 +283,9 @@ impl PlannerApp {
         self.belt_draft_anchors.clear();
         self.belt_draft_from_building = None;
         self.belt_draft_start_port = None;
+        self.pipe_draft_anchors.clear();
+        self.pipe_draft_from_building = None;
+        self.pipe_draft_start_port = None;
     }
 
     fn trigger_manual_update_check(&mut self, ctx: &egui::Context) {
@@ -382,14 +422,15 @@ impl eframe::App for PlannerApp {
                         (ToolMode::Foundation, "Foundations 8x8 [F]"),
                         (ToolMode::Build, "Build [B]"),
                         (ToolMode::Belt, "Belt [C]"),
+                        (ToolMode::Pipe, "Pipe [P]"),
                     ];
                     for (mode, label) in tools {
                         let selected = self.tool == mode;
                         if ui.selectable_label(selected, label).clicked() {
-                            self.tool = mode;
-                            if mode != ToolMode::Belt {
+                            if self.tool != mode {
                                 self.clear_belt_draft();
                             }
+                            self.tool = mode;
                         }
                     }
 
@@ -654,7 +695,15 @@ impl PlannerApp {
                 self.tool = ToolMode::Build;
                 self.clear_belt_draft();
             } else if i.key_pressed(Key::C) {
+                if self.tool != ToolMode::Belt {
+                    self.clear_belt_draft();
+                }
                 self.tool = ToolMode::Belt;
+            } else if i.key_pressed(Key::P) {
+                if self.tool != ToolMode::Pipe {
+                    self.clear_belt_draft();
+                }
+                self.tool = ToolMode::Pipe;
             } else if i.key_pressed(Key::R) {
                 if let Some(Selection::Building(id)) = self.selection {
                     if let Some(b) = self.blueprint.buildings.iter_mut().find(|b| b.id == id) {
@@ -670,6 +719,7 @@ impl PlannerApp {
                     match sel {
                         Selection::Building(id) => self.blueprint.remove_building(id),
                         Selection::Belt(id) => self.blueprint.remove_belt(id),
+                        Selection::Pipe(id) => self.blueprint.remove_pipe(id),
                     }
                     self.selection = None;
                 }
@@ -677,7 +727,7 @@ impl PlannerApp {
                 self.clear_belt_draft();
                 self.selection = None;
                 self.dragging_building_id = None;
-                self.belt_drag_mode = None;
+                self.conduit_drag_mode = None;
                 self.tool = ToolMode::Select;
             }
         });
@@ -692,23 +742,37 @@ impl PlannerApp {
         );
         ui.add_space(4.0);
 
-        for kind in BuildingKind::ALL_PLACEABLE {
-            let (w, h) = kind.size_m();
-            let mw = kind.base_power_mw();
-            let mw_txt = if mw < 0.0 {
-                format!("+{:.0} MW", -mw)
-            } else if mw == 0.0 {
-                "0 MW".to_string()
-            } else {
-                format!("{:.0} MW", mw)
-            };
-            let selected = self.tool == ToolMode::Build && self.build_kind == kind;
-            let text = format!("{}  ({w:.0}×{h:.0}m · {mw_txt})", kind.label());
-            if ui.selectable_label(selected, text).clicked() {
-                self.build_kind = kind;
-                self.tool = ToolMode::Build;
-                self.clear_belt_draft();
-            }
+        let categories: [(&str, &[BuildingKind], bool); 5] = [
+            ("Extraction (All Tiers)", &BuildingKind::EXTRACTION_BUILDINGS, true),
+            ("Production (All Tiers)", &BuildingKind::PRODUCTION_BUILDINGS, true),
+            ("Pipe Logistics & Storage", &BuildingKind::PIPE_LOGISTICS_BUILDINGS, true),
+            ("Belt Logistics & Storage", &BuildingKind::BELT_LOGISTICS_BUILDINGS, false),
+            ("Power", &BuildingKind::POWER_BUILDINGS, false),
+        ];
+
+        for (title, list, default_open) in categories {
+            egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+                .default_open(default_open)
+                .show(ui, |ui| {
+                    for &kind in list {
+                        let (w, h) = kind.size_m();
+                        let mw = kind.base_power_mw();
+                        let mw_txt = if mw < 0.0 {
+                            format!("+{:.0} MW", -mw)
+                        } else if mw == 0.0 {
+                            "0 MW".to_string()
+                        } else {
+                            format!("{:.0} MW", mw)
+                        };
+                        let selected = self.tool == ToolMode::Build && self.build_kind == kind;
+                        let text = format!("{}  ({w:.0}×{h:.0}m · {mw_txt})", kind.label());
+                        if ui.selectable_label(selected, text).clicked() {
+                            self.build_kind = kind;
+                            self.tool = ToolMode::Build;
+                            self.clear_belt_draft();
+                        }
+                    }
+                });
         }
 
         ui.separator();
@@ -720,28 +784,54 @@ impl PlannerApp {
         });
 
         ui.separator();
-        ui.label(egui::RichText::new("Conveyor Belts").strong());
+        ui.label(egui::RichText::new("Conveyor Belts [C]").strong());
         for tier in BeltTier::ALL {
             let selected = self.tool == ToolMode::Belt && self.belt_tier == tier;
-            if ui.selectable_label(selected, tier.label()).clicked() {
+            if ui
+                .selectable_label(
+                    selected,
+                    egui::RichText::new(tier.label()).color(belt_color(tier)),
+                )
+                .clicked()
+            {
                 self.belt_tier = tier;
                 self.tool = ToolMode::Belt;
+            }
+        }
+
+        ui.separator();
+        ui.label(
+            egui::RichText::new("Pipelines [P]")
+                .strong()
+                .color(Color32::from_rgb(78, 212, 240)),
+        );
+        for tier in PipeTier::ALL {
+            let selected = self.tool == ToolMode::Pipe && self.pipe_tier == tier;
+            if ui
+                .selectable_label(
+                    selected,
+                    egui::RichText::new(tier.label()).color(pipe_color(tier)),
+                )
+                .clicked()
+            {
+                self.pipe_tier = tier;
+                self.tool = ToolMode::Pipe;
             }
         }
         ui.add_space(4.0);
         ui.checkbox(
             &mut self.opt_config.allow_belt_overlap,
-            "Allow conveyor overlap / bridges",
+            "Allow conveyor/pipe overlap & bridges",
         )
-        .on_hover_text("When unchecked, belts route around existing belts unless impossible in 2D.");
+        .on_hover_text("When unchecked, conduits route around existing lines without crossings.");
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new("Belt Mode: left-click adds waypoint (snaps to ports); right-click finishes belt.")
+            egui::RichText::new("Belt [C] / Pipe [P]: left-click adds waypoint (snaps to matching ports); right-click finishes.")
                 .size(11.5)
                 .color(Color32::from_rgb(155, 168, 188)),
         );
         ui.label(
-            egui::RichText::new("Foundation Mode: left-click paints 8×8m tile; right-click erases.")
+            egui::RichText::new("Select [V]: click any belt/pipe port to start routing; drag segments to slide; double-click to bend.")
                 .size(11.5)
                 .color(Color32::from_rgb(155, 168, 188)),
         );
@@ -753,6 +843,7 @@ impl PlannerApp {
             &self.opt_config.allowed_buildings,
             self.opt_config.node_purity,
             self.opt_config.max_belt,
+            self.opt_config.max_pipe,
             self.opt_config.underclock_symmetric,
             self.opt_config.use_overclock,
             self.opt_config.max_power_shards,
@@ -820,16 +911,34 @@ impl PlannerApp {
 
         ui.separator();
         ui.label(egui::RichText::new("2. Allowed Buildings").strong());
-        for kind in BuildingKind::OPTIMIZER_MACHINES {
-            let mut enabled = self.opt_config.allowed_buildings.contains(&kind);
-            if ui.checkbox(&mut enabled, kind.label()).changed() {
-                if enabled {
-                    self.opt_config.allowed_buildings.insert(kind);
-                } else {
-                    self.opt_config.allowed_buildings.remove(&kind);
+        egui::CollapsingHeader::new("Extraction")
+            .default_open(true)
+            .show(ui, |ui| {
+                for kind in BuildingKind::OPTIMIZER_EXTRACTION {
+                    let mut enabled = self.opt_config.allowed_buildings.contains(&kind);
+                    if ui.checkbox(&mut enabled, kind.label()).changed() {
+                        if enabled {
+                            self.opt_config.allowed_buildings.insert(kind);
+                        } else {
+                            self.opt_config.allowed_buildings.remove(&kind);
+                        }
+                    }
                 }
-            }
-        }
+            });
+        egui::CollapsingHeader::new("Production")
+            .default_open(true)
+            .show(ui, |ui| {
+                for kind in BuildingKind::PRODUCTION_BUILDINGS {
+                    let mut enabled = self.opt_config.allowed_buildings.contains(&kind);
+                    if ui.checkbox(&mut enabled, kind.label()).changed() {
+                        if enabled {
+                            self.opt_config.allowed_buildings.insert(kind);
+                        } else {
+                            self.opt_config.allowed_buildings.remove(&kind);
+                        }
+                    }
+                }
+            });
 
         ui.separator();
         ui.label(egui::RichText::new("3. Resources & Efficiency").strong());
@@ -847,6 +956,14 @@ impl PlannerApp {
             .show_ui(ui, |ui| {
                 for b in BeltTier::ALL {
                     ui.selectable_value(&mut self.opt_config.max_belt, b, b.label());
+                }
+            });
+
+        egui::ComboBox::from_id_salt("opt_pipe_combo")
+            .selected_text(format!("Max Pipe: {}", self.opt_config.max_pipe.short_label()))
+            .show_ui(ui, |ui| {
+                for p in PipeTier::ALL {
+                    ui.selectable_value(&mut self.opt_config.max_pipe, p, p.label());
                 }
             });
 
@@ -890,7 +1007,10 @@ impl PlannerApp {
             &mut self.opt_config.use_cast_screw,
             "Use alternate Cast Screw recipe",
         );
-        ui.checkbox(&mut self.opt_config.include_miners, "Include Miner Mk.1");
+        ui.checkbox(
+            &mut self.opt_config.include_miners,
+            "Include Extractors (Miners / Pumps)",
+        );
         ui.checkbox(
             &mut self.opt_config.include_containers,
             "Include output Storage Containers",
@@ -932,7 +1052,7 @@ impl PlannerApp {
                 );
             }
             for (ore, rate) in &res.raw_inputs {
-                ui.label(format!("- {}: {:.1}/min", ore.label(), rate));
+                ui.label(format!("- {}: {:.1}{}", ore.label(), rate, ore.unit_suffix()));
             }
             ui.add_space(4.0);
             for st in &res.stages {
@@ -1007,7 +1127,7 @@ impl PlannerApp {
                         }
                     });
 
-                    if kind == BuildingKind::MinerMk1 {
+                    if kind.uses_node_purity() {
                         let mut purity = self.blueprint.buildings[idx]
                             .node_purity
                             .unwrap_or(NodePurity::Normal);
@@ -1062,13 +1182,31 @@ impl PlannerApp {
                         let scale = (self.blueprint.buildings[idx].clock_pct / 100.0)
                             * self.blueprint.buildings[idx].purity_multiplier();
                         for &(it, ir) in rec.inputs {
-                            ui.label(format!("<- {:.2}/m {}", ir * scale, it.label()));
+                            ui.label(format!(
+                                "<- {:.2}{} {}",
+                                ir * scale,
+                                it.unit_suffix(),
+                                it.label()
+                            ));
                         }
                         ui.label(format!(
-                            "-> {:.2}/m {}",
+                            "-> {:.2}{} {}",
                             rec.output.1 * scale,
+                            rec.output.0.unit_suffix(),
                             rec.output.0.label()
                         ));
+                        if let Some((byp_it, byp_r)) = rec.byproduct {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "+ {:.2}{} {} (byproduct)",
+                                    byp_r * scale,
+                                    byp_it.unit_suffix(),
+                                    byp_it.label()
+                                ))
+                                .size(11.5)
+                                .color(Color32::from_rgb(130, 210, 240)),
+                            );
+                        }
                     }
 
                     ui.add_space(6.0);
@@ -1187,9 +1325,120 @@ impl PlannerApp {
                     self.selection = None;
                 }
             }
+            Some(Selection::Pipe(id)) => {
+                let mut delete_me = false;
+                let mut reroute_me = false;
+                if let Some(pipe_idx) = self.blueprint.pipes.iter().position(|p| p.id == id) {
+                    let from_name = self.blueprint.pipes[pipe_idx].from_building.and_then(|bid| {
+                        self.blueprint
+                            .buildings
+                            .iter()
+                            .find(|b| b.id == bid)
+                            .map(|b| b.kind.label().to_string())
+                    });
+                    let to_name = self.blueprint.pipes[pipe_idx].to_building.and_then(|bid| {
+                        self.blueprint
+                            .buildings
+                            .iter()
+                            .find(|b| b.id == bid)
+                            .map(|b| b.kind.label().to_string())
+                    });
+                    let pipe = &mut self.blueprint.pipes[pipe_idx];
+                    ui.label(
+                        egui::RichText::new("Pipeline")
+                            .strong()
+                            .size(15.0)
+                            .color(pipe_color(pipe.tier)),
+                    );
+                    ui.horizontal(|ui| {
+                        for t in PipeTier::ALL {
+                            let c = pipe_color(t);
+                            let selected_t = pipe.tier == t;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(t.short_label())
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if selected_t {
+                                        Color32::from_rgb(16, 20, 26)
+                                    } else {
+                                        c
+                                    }),
+                            )
+                            .fill(if selected_t {
+                                c
+                            } else {
+                                Color32::from_rgb(36, 43, 55)
+                            })
+                            .stroke(Stroke::new(1.2_f32, c));
+                            if ui.add(btn).clicked() {
+                                pipe.tier = t;
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Capacity: {:.0} m³/min ({})",
+                            pipe.tier.capacity_per_min(),
+                            pipe.tier.label()
+                        ))
+                        .size(12.0)
+                        .color(pipe_color(pipe.tier)),
+                    );
+                    if let Some(rate) = pipe.rate_per_min {
+                        let fluid_name = pipe.fluid.map(|i| i.label()).unwrap_or("Fluid");
+                        let cap = pipe.tier.capacity_per_min();
+                        let pct = (rate / cap) * 100.0;
+                        let load_color = if rate > cap + 0.05 {
+                            Color32::from_rgb(245, 105, 105)
+                        } else {
+                            Color32::from_rgb(185, 226, 245)
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Flow: {:.1} m³/min {} ({:.0}% load)",
+                                rate, fluid_name, pct
+                            ))
+                            .size(12.0)
+                            .color(load_color),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "From: {} -> To: {}",
+                            from_name.as_deref().unwrap_or("Free point"),
+                            to_name.as_deref().unwrap_or("Free point")
+                        ))
+                        .size(11.5)
+                        .color(Color32::from_rgb(155, 168, 188)),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Wokwi edit: drag segment to slide · double-click to add bend · drag ends to reconnect",
+                        )
+                        .size(11.0)
+                        .color(Color32::from_rgb(138, 152, 174)),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Auto Re-route").clicked() {
+                            reroute_me = true;
+                        }
+                        if trash_text_button(ui, "Delete pipe [Del]").clicked() {
+                            delete_me = true;
+                        }
+                    });
+                }
+                if reroute_me {
+                    self.reroute_single_pipe(id);
+                }
+                if delete_me {
+                    self.blueprint.remove_pipe(id);
+                    self.selection = None;
+                }
+            }
             None => {
                 ui.label(
-                    egui::RichText::new("Click a building or belt on the canvas to inspect it.")
+                    egui::RichText::new("Click a building, belt, or pipe on the canvas to inspect it.")
                         .color(Color32::from_rgb(155, 168, 188)),
                 );
             }
@@ -1204,15 +1453,17 @@ impl PlannerApp {
             stats.foundation_count * 64
         ));
         ui.label(format!(
-            "Buildings: {}  |  Belts: {}",
-            stats.building_count, stats.belt_count
+            "Buildings: {}  |  Belts: {}  |  Pipes: {}",
+            stats.building_count, stats.belt_count, stats.pipe_count
         ));
         ui.label(format!(
             "Power: {:.1} MW used / {:.1} MW gen.",
             stats.consumed_mw, stats.generated_mw
         ));
-        let crossings_count = find_belt_crossings(&self.blueprint.belts).len();
-        let stacked_count = find_collinear_belt_overlaps(&self.blueprint.belts).len();
+        let crossings_count =
+            find_conduit_crossings(&self.blueprint.belts, &self.blueprint.pipes).len();
+        let stacked_count =
+            find_conduit_collinear_overlaps(&self.blueprint.belts, &self.blueprint.pipes).len();
         let route_col = if stacked_count == 0 {
             Color32::from_rgb(126, 214, 148)
         } else {
@@ -1226,7 +1477,7 @@ impl PlannerApp {
             .size(12.0)
             .color(route_col),
         )
-        .on_hover_text("2-input machine rows (Assemblers/Foundries) require N-1 perpendicular bridges in 2D; stacked overlaps should stay at 0.");
+        .on_hover_text("Uncheck 'Allow conveyor/pipe overlap' to generate 0-bridge planar layouts.");
 
         if !stats.item_consumption.is_empty() {
             ui.add_space(4.0);
@@ -1235,13 +1486,15 @@ impl PlannerApp {
                 if *rate < 0.05 {
                     continue;
                 }
-                let col = if item.is_raw_ore() {
+                let col = if item.is_fluid() {
+                    Color32::from_rgb(95, 210, 240)
+                } else if item.is_raw_ore() {
                     Color32::from_rgb(250, 195, 110)
                 } else {
                     Color32::from_rgb(185, 200, 222)
                 };
                 ui.label(
-                    egui::RichText::new(format!("{:.1}/m {}", rate, item.label()))
+                    egui::RichText::new(format!("{:.1}{} {}", rate, item.unit_suffix(), item.label()))
                         .size(12.0)
                         .color(col),
                 );
@@ -1261,7 +1514,7 @@ impl PlannerApp {
                     Color32::from_rgb(245, 175, 95)
                 };
                 ui.label(
-                    egui::RichText::new(format!("{:+.1}/m {}", net, item.label()))
+                    egui::RichText::new(format!("{:+.1}{} {}", net, item.unit_suffix(), item.label()))
                         .size(12.0)
                         .color(color),
                 );
@@ -1354,7 +1607,9 @@ impl PlannerApp {
                             rotation: self.build_rotation,
                             recipe: default_rec,
                             clock_pct: 100.0,
-                            node_purity: (self.build_kind == BuildingKind::MinerMk1)
+                            node_purity: self
+                                .build_kind
+                                .uses_node_purity()
                                 .then_some(NodePurity::Normal),
                         };
                         if !self.blueprint.overlaps_any(&candidate, None) {
@@ -1376,7 +1631,8 @@ impl PlannerApp {
             ToolMode::Belt => {
                 if response.clicked_by(PointerButton::Primary) {
                     if let Some(w) = pointer_world {
-                        let (anchor, target) = self.snap_to_nearby_anchor(w.x, w.y);
+                        let (anchor, target) =
+                            self.snap_to_nearby_anchor(w.x, w.y, PortMedium::Belt);
                         if self.belt_draft_anchors.is_empty() {
                             self.belt_draft_from_building = target.map(|(bid, _)| bid);
                             self.belt_draft_start_port = target.map(|(_, pidx)| pidx);
@@ -1425,9 +1681,62 @@ impl PlannerApp {
                 }
             }
 
+            ToolMode::Pipe => {
+                if response.clicked_by(PointerButton::Primary) {
+                    if let Some(w) = pointer_world {
+                        let (anchor, target) =
+                            self.snap_to_nearby_anchor(w.x, w.y, PortMedium::Pipe);
+                        if self.pipe_draft_anchors.is_empty() {
+                            self.pipe_draft_from_building = target.map(|(bid, _)| bid);
+                            self.pipe_draft_start_port = target.map(|(_, pidx)| pidx);
+                            self.pipe_draft_anchors.push(anchor);
+                        } else {
+                            self.pipe_draft_anchors.push(anchor);
+                            if target.is_some() && self.pipe_draft_anchors.len() >= 2 {
+                                let points = self.build_belt_polyline(&self.pipe_draft_anchors);
+                                let id = self.blueprint.alloc_id();
+                                self.blueprint.pipes.push(PipeSegment {
+                                    id,
+                                    tier: self.pipe_tier,
+                                    points,
+                                    from_building: self.pipe_draft_from_building.take(),
+                                    from_port_idx: self.pipe_draft_start_port.take(),
+                                    to_building: target.map(|(bid, _)| bid),
+                                    to_port_idx: target.map(|(_, pidx)| pidx),
+                                    rate_per_min: None,
+                                    fluid: None,
+                                });
+                                self.clear_belt_draft();
+                                self.selection = Some(Selection::Pipe(id));
+                            }
+                        }
+                    }
+                } else if response.secondary_clicked() {
+                    if self.pipe_draft_anchors.len() >= 2 {
+                        let points = self.build_belt_polyline(&self.pipe_draft_anchors);
+                        let id = self.blueprint.alloc_id();
+                        self.blueprint.pipes.push(PipeSegment {
+                            id,
+                            tier: self.pipe_tier,
+                            points,
+                            from_building: self.pipe_draft_from_building.take(),
+                            from_port_idx: self.pipe_draft_start_port.take(),
+                            to_building: None,
+                            to_port_idx: None,
+                            rate_per_min: None,
+                            fluid: None,
+                        });
+                        self.clear_belt_draft();
+                        self.selection = Some(Selection::Pipe(id));
+                    } else {
+                        self.clear_belt_draft();
+                    }
+                }
+            }
+
             ToolMode::Select => {
-                let hit_tol_m = (10.0 / self.px_per_m).clamp(0.65, 1.5);
-                let end_tol_m = (12.0 / self.px_per_m).clamp(0.85, 2.0);
+                let hit_tol_m = (10.0 / self.px_per_m).clamp(0.65, 2.2);
+                let end_tol_m = (12.0 / self.px_per_m).clamp(0.85, 2.6);
 
                 if response.double_clicked_by(PointerButton::Primary) {
                     if let Some(w) = pointer_world {
@@ -1437,11 +1746,24 @@ impl PlannerApp {
                             .iter()
                             .any(|b| b.contains_point(w.x, w.y));
                         if !over_building {
-                            if let Some((belt_id, seg_idx)) =
+                            let sx = self.snap_val(w.x);
+                            let sy = self.snap_val(w.y);
+                            if let Some((pipe_id, seg_idx)) =
+                                find_pipe_segment_near(&self.blueprint.pipes, w.x, w.y, hit_tol_m)
+                            {
+                                if let Some(pipe) =
+                                    self.blueprint.pipes.iter_mut().find(|p| p.id == pipe_id)
+                                {
+                                    pipe.points = split_belt_segment(&pipe.points, seg_idx, [sx, sy]);
+                                    self.selection = Some(Selection::Pipe(pipe_id));
+                                    self.status_msg = Some((
+                                        "Inserted pipe bend (drag any segment to slide).".to_string(),
+                                        false,
+                                    ));
+                                }
+                            } else if let Some((belt_id, seg_idx)) =
                                 find_belt_segment_near(&self.blueprint.belts, w.x, w.y, hit_tol_m)
                             {
-                                let sx = self.snap_val(w.x);
-                                let sy = self.snap_val(w.y);
                                 if let Some(belt) =
                                     self.blueprint.belts.iter_mut().find(|b| b.id == belt_id)
                                 {
@@ -1457,16 +1779,31 @@ impl PlannerApp {
                     }
                 } else if response.clicked_by(PointerButton::Primary) {
                     if let Some(w) = pointer_world {
-                        let clicked_selected_belt_handle = match self.selection {
+                        let clicked_selected_conduit_handle = match self.selection {
                             Some(Selection::Belt(sel_id)) => self
                                 .blueprint
                                 .belts
                                 .iter()
                                 .find(|b| b.id == sel_id)
                                 .map_or(false, |b| {
-                                    belt_endpoint_near(b, w.x, w.y, end_tol_m).is_some()
+                                    points_endpoint_near(&b.points, w.x, w.y, end_tol_m).is_some()
                                         || find_belt_segment_near(
                                             std::slice::from_ref(b),
+                                            w.x,
+                                            w.y,
+                                            hit_tol_m,
+                                        )
+                                        .is_some()
+                                }),
+                            Some(Selection::Pipe(sel_id)) => self
+                                .blueprint
+                                .pipes
+                                .iter()
+                                .find(|p| p.id == sel_id)
+                                .map_or(false, |p| {
+                                    points_endpoint_near(&p.points, w.x, w.y, end_tol_m).is_some()
+                                        || find_pipe_segment_near(
+                                            std::slice::from_ref(p),
                                             w.x,
                                             w.y,
                                             hit_tol_m,
@@ -1476,24 +1813,46 @@ impl PlannerApp {
                             _ => false,
                         };
 
-                        if !clicked_selected_belt_handle {
-                            if let Some((bid, pidx, port)) = self.find_port_with_index_near(w.x, w.y)
+                        if !clicked_selected_conduit_handle {
+                            if let Some((bid, pidx, port)) =
+                                self.find_port_with_index_near(w.x, w.y, None)
                             {
-                                self.tool = ToolMode::Belt;
+                                self.clear_belt_draft();
                                 self.selection = None;
-                                self.belt_draft_from_building = Some(bid);
-                                self.belt_draft_start_port = Some(pidx);
-                                self.belt_draft_anchors = vec![PortAnchor::directed(
-                                    [port.x, port.y],
-                                    [port.dir_x, port.dir_y],
-                                )];
-                                self.status_msg = Some((
-                                    format!(
-                                        "Belt ({}) started from port. Click destination or press [Esc] to cancel.",
-                                        self.belt_tier.short_label()
-                                    ),
-                                    false,
-                                ));
+                                match port.medium {
+                                    PortMedium::Belt => {
+                                        self.tool = ToolMode::Belt;
+                                        self.belt_draft_from_building = Some(bid);
+                                        self.belt_draft_start_port = Some(pidx);
+                                        self.belt_draft_anchors = vec![PortAnchor::directed(
+                                            [port.x, port.y],
+                                            [port.dir_x, port.dir_y],
+                                        )];
+                                        self.status_msg = Some((
+                                            format!(
+                                                "Belt ({}) started from port. Click destination or press [Esc] to cancel.",
+                                                self.belt_tier.short_label()
+                                            ),
+                                            false,
+                                        ));
+                                    }
+                                    PortMedium::Pipe => {
+                                        self.tool = ToolMode::Pipe;
+                                        self.pipe_draft_from_building = Some(bid);
+                                        self.pipe_draft_start_port = Some(pidx);
+                                        self.pipe_draft_anchors = vec![PortAnchor::directed(
+                                            [port.x, port.y],
+                                            [port.dir_x, port.dir_y],
+                                        )];
+                                        self.status_msg = Some((
+                                            format!(
+                                                "Pipeline ({}) started from pipe port. Click destination or press [Esc] to cancel.",
+                                                self.pipe_tier.short_label()
+                                            ),
+                                            false,
+                                        ));
+                                    }
+                                }
                             } else if let Some(b) = self
                                 .blueprint
                                 .buildings
@@ -1502,10 +1861,14 @@ impl PlannerApp {
                                 .find(|b| b.contains_point(w.x, w.y))
                             {
                                 self.selection = Some(Selection::Building(b.id));
-                            } else if let Some(belt) =
+                            } else if let Some(pipe_id) =
+                                find_pipe_near(&self.blueprint.pipes, w.x, w.y, hit_tol_m)
+                            {
+                                self.selection = Some(Selection::Pipe(pipe_id));
+                            } else if let Some(belt_id) =
                                 find_belt_near(&self.blueprint.belts, w.x, w.y, hit_tol_m)
                             {
-                                self.selection = Some(Selection::Belt(belt));
+                                self.selection = Some(Selection::Belt(belt_id));
                             } else {
                                 self.selection = None;
                             }
@@ -1515,35 +1878,74 @@ impl PlannerApp {
 
                 if response.drag_started_by(PointerButton::Primary) {
                     if let Some(w) = pointer_world {
-                        let mut started_belt_drag = false;
-                        if let Some(Selection::Belt(sel_id)) = self.selection {
-                            if let Some(belt) =
-                                self.blueprint.belts.iter().find(|b| b.id == sel_id)
-                            {
-                                if let Some(is_start) = belt_endpoint_near(belt, w.x, w.y, end_tol_m)
+                        let mut started_conduit_drag = false;
+                        match self.selection {
+                            Some(Selection::Belt(sel_id)) => {
+                                if let Some(belt) =
+                                    self.blueprint.belts.iter().find(|b| b.id == sel_id)
                                 {
-                                    self.belt_drag_mode = Some(BeltDragMode::ReconnectEnd {
-                                        belt_id: sel_id,
-                                        is_start,
-                                    });
-                                    started_belt_drag = true;
-                                } else if let Some((_, seg_idx)) = find_belt_segment_near(
-                                    std::slice::from_ref(belt),
-                                    w.x,
-                                    w.y,
-                                    hit_tol_m,
-                                ) {
-                                    self.belt_drag_mode = Some(BeltDragMode::SlideSegment {
-                                        belt_id: sel_id,
-                                        orig_points: belt.points.clone(),
-                                        orig_seg_idx: seg_idx,
-                                    });
-                                    started_belt_drag = true;
+                                    if let Some(is_start) =
+                                        points_endpoint_near(&belt.points, w.x, w.y, end_tol_m)
+                                    {
+                                        self.conduit_drag_mode =
+                                            Some(ConduitDragMode::ReconnectEnd {
+                                                id: sel_id,
+                                                is_pipe: false,
+                                                is_start,
+                                            });
+                                        started_conduit_drag = true;
+                                    } else if let Some((_, seg_idx)) = find_belt_segment_near(
+                                        std::slice::from_ref(belt),
+                                        w.x,
+                                        w.y,
+                                        hit_tol_m,
+                                    ) {
+                                        self.conduit_drag_mode =
+                                            Some(ConduitDragMode::SlideSegment {
+                                                id: sel_id,
+                                                is_pipe: false,
+                                                orig_points: belt.points.clone(),
+                                                orig_seg_idx: seg_idx,
+                                            });
+                                        started_conduit_drag = true;
+                                    }
                                 }
                             }
+                            Some(Selection::Pipe(sel_id)) => {
+                                if let Some(pipe) =
+                                    self.blueprint.pipes.iter().find(|p| p.id == sel_id)
+                                {
+                                    if let Some(is_start) =
+                                        points_endpoint_near(&pipe.points, w.x, w.y, end_tol_m)
+                                    {
+                                        self.conduit_drag_mode =
+                                            Some(ConduitDragMode::ReconnectEnd {
+                                                id: sel_id,
+                                                is_pipe: true,
+                                                is_start,
+                                            });
+                                        started_conduit_drag = true;
+                                    } else if let Some((_, seg_idx)) = find_pipe_segment_near(
+                                        std::slice::from_ref(pipe),
+                                        w.x,
+                                        w.y,
+                                        hit_tol_m,
+                                    ) {
+                                        self.conduit_drag_mode =
+                                            Some(ConduitDragMode::SlideSegment {
+                                                id: sel_id,
+                                                is_pipe: true,
+                                                orig_points: pipe.points.clone(),
+                                                orig_seg_idx: seg_idx,
+                                            });
+                                        started_conduit_drag = true;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
 
-                        if !started_belt_drag && self.find_port_near(w.x, w.y).is_none() {
+                        if !started_conduit_drag && self.find_port_near(w.x, w.y).is_none() {
                             if let Some(b) = self
                                 .blueprint
                                 .buildings
@@ -1554,6 +1956,20 @@ impl PlannerApp {
                                 self.dragging_building_id = Some(b.id);
                                 self.selection = Some(Selection::Building(b.id));
                                 self.drag_offset = Vec2::new(b.x - w.x, b.y - w.y);
+                            } else if let Some((pipe_id, seg_idx)) =
+                                find_pipe_segment_near(&self.blueprint.pipes, w.x, w.y, hit_tol_m)
+                            {
+                                if let Some(pipe) =
+                                    self.blueprint.pipes.iter().find(|p| p.id == pipe_id)
+                                {
+                                    self.selection = Some(Selection::Pipe(pipe_id));
+                                    self.conduit_drag_mode = Some(ConduitDragMode::SlideSegment {
+                                        id: pipe_id,
+                                        is_pipe: true,
+                                        orig_points: pipe.points.clone(),
+                                        orig_seg_idx: seg_idx,
+                                    });
+                                }
                             } else if let Some((belt_id, seg_idx)) =
                                 find_belt_segment_near(&self.blueprint.belts, w.x, w.y, hit_tol_m)
                             {
@@ -1561,8 +1977,9 @@ impl PlannerApp {
                                     self.blueprint.belts.iter().find(|b| b.id == belt_id)
                                 {
                                     self.selection = Some(Selection::Belt(belt_id));
-                                    self.belt_drag_mode = Some(BeltDragMode::SlideSegment {
-                                        belt_id,
+                                    self.conduit_drag_mode = Some(ConduitDragMode::SlideSegment {
+                                        id: belt_id,
+                                        is_pipe: false,
                                         orig_points: belt.points.clone(),
                                         orig_seg_idx: seg_idx,
                                     });
@@ -1574,23 +1991,38 @@ impl PlannerApp {
 
                 if response.dragged_by(PointerButton::Primary) {
                     if let Some(w) = pointer_world {
-                        match self.belt_drag_mode.clone() {
-                            Some(BeltDragMode::SlideSegment {
-                                belt_id,
+                        match self.conduit_drag_mode.clone() {
+                            Some(ConduitDragMode::SlideSegment {
+                                id,
+                                is_pipe,
                                 orig_points,
                                 orig_seg_idx,
                             }) => {
                                 let nx = self.snap_val(w.x);
                                 let ny = self.snap_val(w.y);
-                                if let Some(belt) =
-                                    self.blueprint.belts.iter_mut().find(|b| b.id == belt_id)
+                                let slid = slide_belt_segment(&orig_points, orig_seg_idx, [nx, ny]);
+                                if is_pipe {
+                                    if let Some(pipe) =
+                                        self.blueprint.pipes.iter_mut().find(|p| p.id == id)
+                                    {
+                                        pipe.points = slid;
+                                    }
+                                } else if let Some(belt) =
+                                    self.blueprint.belts.iter_mut().find(|b| b.id == id)
                                 {
-                                    belt.points =
-                                        slide_belt_segment(&orig_points, orig_seg_idx, [nx, ny]);
+                                    belt.points = slid;
                                 }
                             }
-                            Some(BeltDragMode::ReconnectEnd { belt_id, is_start }) => {
-                                self.reconnect_belt_endpoint(belt_id, is_start, w.x, w.y);
+                            Some(ConduitDragMode::ReconnectEnd {
+                                id,
+                                is_pipe,
+                                is_start,
+                            }) => {
+                                if is_pipe {
+                                    self.reconnect_pipe_endpoint(id, is_start, w.x, w.y);
+                                } else {
+                                    self.reconnect_belt_endpoint(id, is_start, w.x, w.y);
+                                }
                             }
                             None => {
                                 if let Some(drag_id) = self.dragging_building_id {
@@ -1628,7 +2060,7 @@ impl PlannerApp {
 
                 if response.drag_stopped_by(PointerButton::Primary) {
                     self.dragging_building_id = None;
-                    self.belt_drag_mode = None;
+                    self.conduit_drag_mode = None;
                 }
             }
         }
@@ -1717,13 +2149,17 @@ impl PlannerApp {
             painter.line_segment([a, b], grid_stroke);
         }
 
-        // 2. Existing belts + overhead bridge markers
+        // 2. Existing belts & pipes + overhead bridge markers
         for belt in &self.blueprint.belts {
             let is_sel = self.selection == Some(Selection::Belt(belt.id));
             self.draw_belt(painter, rect, belt, is_sel);
         }
+        for pipe in &self.blueprint.pipes {
+            let is_sel = self.selection == Some(Selection::Pipe(pipe.id));
+            self.draw_pipe(painter, rect, pipe, is_sel);
+        }
 
-        for crossing in find_belt_crossings(&self.blueprint.belts) {
+        for crossing in find_conduit_crossings(&self.blueprint.belts, &self.blueprint.pipes) {
             let sp = self.world_to_screen(rect, crossing[0], crossing[1]);
             painter.circle_filled(sp, 4.0, Color32::from_rgb(18, 22, 29));
             painter.circle_stroke(
@@ -1738,7 +2174,7 @@ impl PlannerApp {
             let mut preview_anchors = self.belt_draft_anchors.clone();
             if let Some(hp) = hover_pos {
                 let w = self.screen_to_world(rect, hp);
-                let (cursor_anchor, _) = self.snap_to_nearby_anchor(w.x, w.y);
+                let (cursor_anchor, _) = self.snap_to_nearby_anchor(w.x, w.y, PortMedium::Belt);
                 preview_anchors.push(cursor_anchor);
             }
             let routed = self.build_belt_polyline(&preview_anchors);
@@ -1754,11 +2190,51 @@ impl PlannerApp {
             }
         }
 
+        // Active pipe draft preview (tubular cyan casing)
+        if self.tool == ToolMode::Pipe && !self.pipe_draft_anchors.is_empty() {
+            let mut preview_anchors = self.pipe_draft_anchors.clone();
+            if let Some(hp) = hover_pos {
+                let w = self.screen_to_world(rect, hp);
+                let (cursor_anchor, _) = self.snap_to_nearby_anchor(w.x, w.y, PortMedium::Pipe);
+                preview_anchors.push(cursor_anchor);
+            }
+            let routed = self.build_belt_polyline(&preview_anchors);
+            let pts: Vec<Pos2> = routed
+                .iter()
+                .map(|p| self.world_to_screen(rect, p[0], p[1]))
+                .collect();
+            let p_col = pipe_color(self.pipe_tier);
+            for win in pts.windows(2) {
+                painter.line_segment(
+                    [win[0], win[1]],
+                    Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(14, 24, 34, 210)),
+                );
+                painter.line_segment(
+                    [win[0], win[1]],
+                    Stroke::new(
+                        3.6_f32,
+                        Color32::from_rgba_unmultiplied(p_col.r(), p_col.g(), p_col.b(), 215),
+                    ),
+                );
+                painter.line_segment(
+                    [win[0], win[1]],
+                    Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(235, 252, 255, 175)),
+                );
+            }
+        }
+
         // 3. Placed buildings
-        let hovered_port = if matches!(self.tool, ToolMode::Select | ToolMode::Belt) {
+        let hovered_port = if matches!(self.tool, ToolMode::Select | ToolMode::Belt | ToolMode::Pipe)
+        {
+            let filter = match self.tool {
+                ToolMode::Belt => Some(PortMedium::Belt),
+                ToolMode::Pipe => Some(PortMedium::Pipe),
+                _ => None,
+            };
             hover_pos.and_then(|hp| {
                 let w = self.screen_to_world(rect, hp);
-                self.find_port_near(w.x, w.y)
+                self.find_port_with_index_near(w.x, w.y, filter)
+                    .map(|(bid, _, p)| (bid, p))
             })
         } else {
             None
@@ -1806,8 +2282,8 @@ impl PlannerApp {
             }
         }
 
-        // 5. Hover belt tooltip (tier, capacity, load & Wokwi edit hint)
-        if self.belt_drag_mode.is_none() && self.dragging_building_id.is_none() {
+        // 5. Hover belt / pipe tooltip (tier, capacity, load & Wokwi edit hint)
+        if self.conduit_drag_mode.is_none() && self.dragging_building_id.is_none() {
             if let Some(hp) = hover_pos {
                 let w = self.screen_to_world(rect, hp);
                 let over_building = self
@@ -1815,9 +2291,15 @@ impl PlannerApp {
                     .buildings
                     .iter()
                     .any(|b| b.contains_point(w.x, w.y));
-                let hit_tol_m = (10.0 / self.px_per_m).clamp(0.6, 1.5);
+                let hit_tol_m = (10.0 / self.px_per_m).clamp(0.6, 2.0);
                 if !over_building {
-                    if let Some(belt_id) = find_belt_near(&self.blueprint.belts, w.x, w.y, hit_tol_m)
+                    if let Some(pipe_id) = find_pipe_near(&self.blueprint.pipes, w.x, w.y, hit_tol_m)
+                    {
+                        if let Some(pipe) = self.blueprint.pipes.iter().find(|p| p.id == pipe_id) {
+                            self.draw_pipe_hover_tooltip(painter, rect, hp, pipe);
+                        }
+                    } else if let Some(belt_id) =
+                        find_belt_near(&self.blueprint.belts, w.x, w.y, hit_tol_m)
                     {
                         if let Some(belt) = self.blueprint.belts.iter().find(|b| b.id == belt_id) {
                             self.draw_belt_hover_tooltip(painter, rect, hp, belt);
@@ -1830,6 +2312,7 @@ impl PlannerApp {
 
     fn ui_belt_legend_hud(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
         self.hovered_legend_tier = None;
+        self.hovered_legend_pipe_tier = None;
         egui::Area::new(egui::Id::new("belt_tier_legend_hud"))
             .fixed_pos(Pos2::new(canvas_rect.max.x - 10.0, canvas_rect.min.y + 10.0))
             .pivot(Align2::RIGHT_TOP)
@@ -1842,7 +2325,7 @@ impl PlannerApp {
                     .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                     .show(ui, |ui| {
                         ui.label(
-                            egui::RichText::new("Conveyors (click: brush · hover: highlight)")
+                            egui::RichText::new("Conveyors & Pipes (click: brush · hover: highlight)")
                                 .size(10.5)
                                 .color(Color32::from_rgb(160, 174, 196)),
                         );
@@ -1850,11 +2333,11 @@ impl PlannerApp {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for t in BeltTier::ALL {
                                 let c = belt_color(t);
-                                let active = self.belt_tier == t;
+                                let active = self.tool == ToolMode::Belt && self.belt_tier == t;
                                 let chevrons = match t {
                                     BeltTier::Mk1 => ">",
                                     BeltTier::Mk2 | BeltTier::Mk3 => ">>",
-                                    BeltTier::Mk4 | BeltTier::Mk5 => ">>>",
+                                    BeltTier::Mk4 | BeltTier::Mk5 | BeltTier::Mk6 => ">>>",
                                 };
                                 let label = format!(
                                     "{} {} {:.0}",
@@ -1864,7 +2347,7 @@ impl PlannerApp {
                                 );
                                 let btn = egui::Button::new(
                                     egui::RichText::new(label)
-                                        .size(11.0)
+                                        .size(10.5)
                                         .strong()
                                         .color(if active {
                                             Color32::from_rgb(16, 20, 26)
@@ -1885,6 +2368,55 @@ impl PlannerApp {
                                 }
                                 if resp.clicked() {
                                     self.belt_tier = t;
+                                    self.tool = ToolMode::Belt;
+                                }
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(
+                                egui::RichText::new("Pipes:")
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(140, 196, 224)),
+                            );
+                            for pt in PipeTier::ALL {
+                                let c = pipe_color(pt);
+                                let active = self.tool == ToolMode::Pipe && self.pipe_tier == pt;
+                                let rings = match pt {
+                                    PipeTier::Mk1 => "◯",
+                                    PipeTier::Mk2 => "◎",
+                                };
+                                let label = format!(
+                                    "{} {} {:.0} m³",
+                                    rings,
+                                    pt.short_label(),
+                                    pt.capacity_per_min()
+                                );
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(10.5)
+                                        .strong()
+                                        .color(if active {
+                                            Color32::from_rgb(14, 22, 30)
+                                        } else {
+                                            c
+                                        }),
+                                )
+                                .fill(if active {
+                                    c
+                                } else {
+                                    Color32::from_rgb(20, 32, 42)
+                                })
+                                .stroke(Stroke::new(1.3_f32, c))
+                                .rounding(Rounding::same(8.0));
+                                let resp = ui.add(btn);
+                                if resp.hovered() {
+                                    self.hovered_legend_pipe_tier = Some(pt);
+                                }
+                                if resp.clicked() {
+                                    self.pipe_tier = pt;
+                                    self.tool = ToolMode::Pipe;
                                 }
                             }
                         });
@@ -1917,25 +2449,75 @@ impl PlannerApp {
                 .unwrap_or_else(|| PortAnchor::free(*belt.points.last().unwrap())),
             _ => PortAnchor::free(*belt.points.last().unwrap()),
         };
-        let other_belts: Vec<BeltSegment> = self
+        let other_paths: Vec<Vec<[f32; 2]>> = self
             .blueprint
             .belts
             .iter()
             .filter(|b| b.id != belt_id)
-            .cloned()
+            .map(|b| b.points.clone())
+            .chain(self.blueprint.pipes.iter().map(|p| p.points.clone()))
             .collect();
-        self.blueprint.belts[idx].points = route_belt(
+        let path_refs: Vec<&[[f32; 2]]> = other_paths.iter().map(|v| v.as_slice()).collect();
+        self.blueprint.belts[idx].points = route_conduit(
             start_anchor,
             end_anchor,
             &self.blueprint.buildings,
-            &other_belts,
+            &path_refs,
+            self.opt_config.allow_belt_overlap,
+        );
+    }
+
+    fn reroute_single_pipe(&mut self, pipe_id: u64) {
+        self.blueprint.repair_belt_port_links();
+        let Some(idx) = self.blueprint.pipes.iter().position(|p| p.id == pipe_id) else {
+            return;
+        };
+        let pipe = self.blueprint.pipes[idx].clone();
+        if pipe.points.len() < 2 {
+            return;
+        }
+        let start_anchor = match (pipe.from_building, pipe.from_port_idx) {
+            (Some(bid), Some(pidx)) => self
+                .blueprint
+                .get_world_port(bid, pidx)
+                .map(|wp| PortAnchor::directed([wp.x, wp.y], [wp.dir_x, wp.dir_y]))
+                .unwrap_or_else(|| PortAnchor::free(pipe.points[0])),
+            _ => PortAnchor::free(pipe.points[0]),
+        };
+        let end_anchor = match (pipe.to_building, pipe.to_port_idx) {
+            (Some(bid), Some(pidx)) => self
+                .blueprint
+                .get_world_port(bid, pidx)
+                .map(|wp| PortAnchor::directed([wp.x, wp.y], [wp.dir_x, wp.dir_y]))
+                .unwrap_or_else(|| PortAnchor::free(*pipe.points.last().unwrap())),
+            _ => PortAnchor::free(*pipe.points.last().unwrap()),
+        };
+        let other_paths: Vec<Vec<[f32; 2]>> = self
+            .blueprint
+            .belts
+            .iter()
+            .map(|b| b.points.clone())
+            .chain(
+                self.blueprint
+                    .pipes
+                    .iter()
+                    .filter(|p| p.id != pipe_id)
+                    .map(|p| p.points.clone()),
+            )
+            .collect();
+        let path_refs: Vec<&[[f32; 2]]> = other_paths.iter().map(|v| v.as_slice()).collect();
+        self.blueprint.pipes[idx].points = route_conduit(
+            start_anchor,
+            end_anchor,
+            &self.blueprint.buildings,
+            &path_refs,
             self.opt_config.allow_belt_overlap,
         );
     }
 
     fn reconnect_belt_endpoint(&mut self, belt_id: u64, is_start: bool, wx: f32, wy: f32) {
         self.blueprint.repair_belt_port_links();
-        let (new_anchor, target) = self.snap_to_nearby_anchor(wx, wy);
+        let (new_anchor, target) = self.snap_to_nearby_anchor(wx, wy, PortMedium::Belt);
         let Some(idx) = self.blueprint.belts.iter().position(|b| b.id == belt_id) else {
             return;
         };
@@ -1974,19 +2556,144 @@ impl PlannerApp {
             }
         };
 
-        let other_belts: Vec<BeltSegment> = self
+        let other_paths: Vec<Vec<[f32; 2]>> = self
             .blueprint
             .belts
             .iter()
             .filter(|b| b.id != belt_id)
-            .cloned()
+            .map(|b| b.points.clone())
+            .chain(self.blueprint.pipes.iter().map(|p| p.points.clone()))
             .collect();
-        self.blueprint.belts[idx].points = route_belt(
+        let path_refs: Vec<&[[f32; 2]]> = other_paths.iter().map(|v| v.as_slice()).collect();
+        self.blueprint.belts[idx].points = route_conduit(
             start_anchor,
             end_anchor,
             &self.blueprint.buildings,
-            &other_belts,
+            &path_refs,
             self.opt_config.allow_belt_overlap,
+        );
+    }
+
+    fn reconnect_pipe_endpoint(&mut self, pipe_id: u64, is_start: bool, wx: f32, wy: f32) {
+        self.blueprint.repair_belt_port_links();
+        let (new_anchor, target) = self.snap_to_nearby_anchor(wx, wy, PortMedium::Pipe);
+        let Some(idx) = self.blueprint.pipes.iter().position(|p| p.id == pipe_id) else {
+            return;
+        };
+
+        if is_start {
+            self.blueprint.pipes[idx].from_building = target.map(|(bid, _)| bid);
+            self.blueprint.pipes[idx].from_port_idx = target.map(|(_, pidx)| pidx);
+        } else {
+            self.blueprint.pipes[idx].to_building = target.map(|(bid, _)| bid);
+            self.blueprint.pipes[idx].to_port_idx = target.map(|(_, pidx)| pidx);
+        }
+
+        let pipe = self.blueprint.pipes[idx].clone();
+        let start_anchor = if is_start {
+            new_anchor
+        } else {
+            match (pipe.from_building, pipe.from_port_idx) {
+                (Some(bid), Some(pidx)) => self
+                    .blueprint
+                    .get_world_port(bid, pidx)
+                    .map(|wp| PortAnchor::directed([wp.x, wp.y], [wp.dir_x, wp.dir_y]))
+                    .unwrap_or_else(|| PortAnchor::free(pipe.points[0])),
+                _ => PortAnchor::free(pipe.points[0]),
+            }
+        };
+        let end_anchor = if !is_start {
+            new_anchor
+        } else {
+            match (pipe.to_building, pipe.to_port_idx) {
+                (Some(bid), Some(pidx)) => self
+                    .blueprint
+                    .get_world_port(bid, pidx)
+                    .map(|wp| PortAnchor::directed([wp.x, wp.y], [wp.dir_x, wp.dir_y]))
+                    .unwrap_or_else(|| PortAnchor::free(*pipe.points.last().unwrap())),
+                _ => PortAnchor::free(*pipe.points.last().unwrap()),
+            }
+        };
+
+        let other_paths: Vec<Vec<[f32; 2]>> = self
+            .blueprint
+            .belts
+            .iter()
+            .map(|b| b.points.clone())
+            .chain(
+                self.blueprint
+                    .pipes
+                    .iter()
+                    .filter(|p| p.id != pipe_id)
+                    .map(|p| p.points.clone()),
+            )
+            .collect();
+        let path_refs: Vec<&[[f32; 2]]> = other_paths.iter().map(|v| v.as_slice()).collect();
+        self.blueprint.pipes[idx].points = route_conduit(
+            start_anchor,
+            end_anchor,
+            &self.blueprint.buildings,
+            &path_refs,
+            self.opt_config.allow_belt_overlap,
+        );
+    }
+
+    fn draw_pipe_hover_tooltip(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: Rect,
+        cursor: Pos2,
+        pipe: &PipeSegment,
+    ) {
+        let color = pipe_color(pipe.tier);
+        let cap = pipe.tier.capacity_per_min();
+        let line1 = format!("{} · {:.0} m³/min max", pipe.tier.short_label(), cap);
+        let line2 = if let Some(rate) = pipe.rate_per_min {
+            let fluid_name = pipe.fluid.map(|i| i.label()).unwrap_or("Fluid");
+            let pct = (rate / cap) * 100.0;
+            format!("{}: {:.1} m³/min ({:.0}% load)", fluid_name, rate, pct)
+        } else {
+            "Manual pipeline (no auto-rate)".to_string()
+        };
+        let line3 = "Drag segment: slide · Double-click: bend · Drag ends: reconnect";
+
+        let box_w = 328.0_f32;
+        let box_h = 58.0_f32;
+        let mut min_x = cursor.x + 14.0;
+        let mut min_y = cursor.y + 14.0;
+        if min_x + box_w > canvas_rect.max.x - 8.0 {
+            min_x = (cursor.x - box_w - 10.0).max(canvas_rect.min.x + 8.0);
+        }
+        if min_y + box_h > canvas_rect.max.y - 8.0 {
+            min_y = (cursor.y - box_h - 10.0).max(canvas_rect.min.y + 8.0);
+        }
+        let tip_rect = Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(box_w, box_h));
+        painter.rect(
+            tip_rect,
+            Rounding::same(7.0),
+            Color32::from_rgba_unmultiplied(14, 22, 32, 242),
+            Stroke::new(1.4_f32, color),
+        );
+        painter.text(
+            Pos2::new(tip_rect.min.x + 8.0, tip_rect.min.y + 8.0),
+            Align2::LEFT_TOP,
+            line1,
+            FontId::proportional(12.5),
+            color,
+        );
+        painter.text(
+            Pos2::new(tip_rect.min.x + 8.0, tip_rect.min.y + 24.0),
+            Align2::LEFT_TOP,
+            line2,
+            FontId::monospace(11.5),
+            Color32::from_rgb(224, 244, 252),
+        );
+        painter.text(
+            Pos2::new(tip_rect.min.x + 8.0, tip_rect.min.y + 40.0),
+            Align2::LEFT_TOP,
+            line3,
+            FontId::proportional(10.5),
+            Color32::from_rgb(150, 175, 196),
         );
     }
 
@@ -2055,7 +2762,9 @@ impl PlannerApp {
         }
         let base_color = belt_color(belt.tier);
         let legend_match = self.hovered_legend_tier == Some(belt.tier);
-        let dimmed = self.hovered_legend_tier.is_some() && !legend_match && !selected;
+        let dimmed = (self.hovered_legend_tier.is_some() || self.hovered_legend_pipe_tier.is_some())
+            && !legend_match
+            && !selected;
         let color = if dimmed {
             Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), 65)
         } else {
@@ -2068,6 +2777,7 @@ impl PlannerApp {
             BeltTier::Mk3 => 0.32,
             BeltTier::Mk4 => 0.36,
             BeltTier::Mk5 => 0.40,
+            BeltTier::Mk6 => 0.44,
         };
         let width = (self.px_per_m * tier_mult).clamp(1.3, 8.0);
         let screen_pts: Vec<Pos2> = belt
@@ -2103,7 +2813,7 @@ impl PlannerApp {
         let chevron_count = match belt.tier {
             BeltTier::Mk1 => 1usize,
             BeltTier::Mk2 | BeltTier::Mk3 => 2usize,
-            BeltTier::Mk4 | BeltTier::Mk5 => 3usize,
+            BeltTier::Mk4 | BeltTier::Mk5 | BeltTier::Mk6 => 3usize,
         };
 
         let mut best_seg_len = 0.0_f32;
@@ -2203,6 +2913,201 @@ impl PlannerApp {
         }
     }
 
+    fn draw_pipe(&self, painter: &egui::Painter, rect: Rect, pipe: &PipeSegment, selected: bool) {
+        if pipe.points.len() < 2 {
+            return;
+        }
+        let base_color = pipe_color(pipe.tier);
+        let legend_match = self.hovered_legend_pipe_tier == Some(pipe.tier);
+        let dimmed = (self.hovered_legend_tier.is_some() || self.hovered_legend_pipe_tier.is_some())
+            && !legend_match
+            && !selected;
+        let alpha = if dimmed { 70 } else { 255 };
+        let body_color = Color32::from_rgba_unmultiplied(
+            base_color.r(),
+            base_color.g(),
+            base_color.b(),
+            alpha,
+        );
+        let casing_color = Color32::from_rgba_unmultiplied(12, 22, 32, if dimmed { 90 } else { 245 });
+        let highlight_color =
+            Color32::from_rgba_unmultiplied(230, 250, 255, if dimmed { 40 } else { 155 });
+        let flange_color = match pipe.tier {
+            PipeTier::Mk1 => Color32::from_rgba_unmultiplied(228, 146, 82, alpha),
+            PipeTier::Mk2 => Color32::from_rgba_unmultiplied(195, 240, 255, alpha),
+        };
+
+        let pipe_mult = match pipe.tier {
+            PipeTier::Mk1 => 0.42,
+            PipeTier::Mk2 => 0.50,
+        };
+        let width = (self.px_per_m * pipe_mult).clamp(2.8, 10.5);
+        let casing_w = width + 3.2;
+        let screen_pts: Vec<Pos2> = pipe
+            .points
+            .iter()
+            .map(|p| self.world_to_screen(rect, p[0], p[1]))
+            .collect();
+
+        if selected {
+            for win in screen_pts.windows(2) {
+                painter.line_segment(
+                    [win[0], win[1]],
+                    Stroke::new(casing_w + 4.0, Color32::from_rgb(255, 255, 255)),
+                );
+            }
+        } else if legend_match {
+            for win in screen_pts.windows(2) {
+                painter.line_segment(
+                    [win[0], win[1]],
+                    Stroke::new(
+                        casing_w + 5.0,
+                        Color32::from_rgba_unmultiplied(
+                            base_color.r(),
+                            base_color.g(),
+                            base_color.b(),
+                            120,
+                        ),
+                    ),
+                );
+            }
+        }
+
+        // 1. Dark outer metallic pipe casing + rounded elbow fittings
+        for win in screen_pts.windows(2) {
+            painter.line_segment([win[0], win[1]], Stroke::new(casing_w, casing_color));
+        }
+        for &pt in &screen_pts {
+            painter.circle_filled(pt, casing_w * 0.5, casing_color);
+        }
+
+        // 2. Main tubular pipe body + rounded inner elbows
+        let mut best_seg_len = 0.0_f32;
+        let mut best_seg_mid = screen_pts[0];
+        for win in screen_pts.windows(2) {
+            painter.line_segment([win[0], win[1]], Stroke::new(width, body_color));
+            let v = win[1] - win[0];
+            let len = v.length();
+            if len > best_seg_len {
+                best_seg_len = len;
+                best_seg_mid = win[0] + v * 0.5;
+            }
+        }
+        for &pt in &screen_pts {
+            painter.circle_filled(pt, width * 0.5, body_color);
+        }
+
+        // 3. Center specular highlight stripe (cylindrical 3D tube sheen)
+        let sheen_w = (width * 0.28).max(1.0);
+        for win in screen_pts.windows(2) {
+            painter.line_segment([win[0], win[1]], Stroke::new(sheen_w, highlight_color));
+        }
+
+        // 4. Metallic pipe flange rings along straight runs (1 ring = Mk.1, 2 rings = Mk.2)
+        if self.px_per_m >= 3.0 {
+            let flange_half = casing_w * 0.58;
+            let ring_stroke = Stroke::new((width * 0.28).clamp(1.3, 2.4), flange_color);
+            for win in screen_pts.windows(2) {
+                let v = win[1] - win[0];
+                let len = v.length();
+                if len < 18.0 {
+                    continue;
+                }
+                let dir = v / len;
+                let perp = Vec2::new(-dir.y, dir.x);
+                let step = 30.0_f32;
+                let count = ((len / step).floor() as usize).max(1);
+                for ci in 1..=count {
+                    let t = (ci as f32) / (count as f32 + 1.0);
+                    let c = win[0] + v * t;
+                    match pipe.tier {
+                        PipeTier::Mk1 => {
+                            painter.line_segment(
+                                [c - perp * flange_half, c + perp * flange_half],
+                                ring_stroke,
+                            );
+                        }
+                        PipeTier::Mk2 => {
+                            let c1 = c - dir * 2.2;
+                            let c2 = c + dir * 2.2;
+                            painter.line_segment(
+                                [c1 - perp * flange_half, c1 + perp * flange_half],
+                                ring_stroke,
+                            );
+                            painter.line_segment(
+                                [c2 - perp * flange_half, c2 + perp * flange_half],
+                                ring_stroke,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Rounded fluid badge
+        if self.px_per_m >= 7.5 && (best_seg_len >= 28.0 || pipe.rate_per_min.is_some()) {
+            let label = if let Some(rate) = pipe.rate_per_min {
+                format!("{} · {:.0} m³", pipe.tier.badge_label(), rate)
+            } else {
+                pipe.tier.badge_label().to_string()
+            };
+            let badge_w = if pipe.rate_per_min.is_some() { 82.0 } else { 44.0 };
+            let bg = Rect::from_center_size(best_seg_mid, Vec2::new(badge_w, 16.0));
+            painter.rect(
+                bg,
+                Rounding::same(8.0),
+                Color32::from_rgba_unmultiplied(12, 24, 36, if dimmed { 110 } else { 242 }),
+                Stroke::new(1.2_f32, body_color),
+            );
+            painter.text(
+                best_seg_mid,
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(10.0),
+                if dimmed {
+                    Color32::from_rgba_unmultiplied(220, 245, 255, 90)
+                } else {
+                    Color32::from_rgb(224, 246, 255)
+                },
+            );
+        }
+
+        // 6. Wokwi handles when selected
+        if selected {
+            for win in screen_pts.windows(2) {
+                let v = win[1] - win[0];
+                let len = v.length();
+                if len >= 18.0 {
+                    let mid = win[0] + v * 0.5;
+                    let dir = v / len;
+                    let perp = Vec2::new(-dir.y, dir.x);
+                    painter.circle_filled(mid, 4.4, Color32::from_rgb(250, 149, 73));
+                    painter.circle_stroke(
+                        mid,
+                        4.4,
+                        Stroke::new(1.2_f32, Color32::from_rgb(16, 20, 26)),
+                    );
+                    painter.line_segment(
+                        [mid - perp * 5.8, mid + perp * 5.8],
+                        Stroke::new(1.5_f32, Color32::WHITE),
+                    );
+                }
+            }
+            for p in screen_pts.iter().skip(1).take(screen_pts.len().saturating_sub(2)) {
+                painter.circle_filled(*p, 3.4, Color32::WHITE);
+                painter.circle_stroke(*p, 3.4, Stroke::new(1.0_f32, Color32::from_rgb(16, 24, 34)));
+            }
+            for end_pt in [screen_pts[0], *screen_pts.last().unwrap()] {
+                painter.circle_filled(end_pt, 5.8, Color32::from_rgb(255, 255, 255));
+                painter.circle_stroke(
+                    end_pt,
+                    5.8,
+                    Stroke::new(2.2_f32, Color32::from_rgb(42, 198, 224)),
+                );
+            }
+        }
+    }
+
     fn draw_building(
         &self,
         painter: &egui::Painter,
@@ -2220,12 +3125,33 @@ impl PlannerApp {
 
         let base_color = match b.kind {
             BuildingKind::MinerMk1 => Color32::from_rgb(214, 134, 52),
+            BuildingKind::MinerMk2 => Color32::from_rgb(232, 158, 56),
+            BuildingKind::MinerMk3 => Color32::from_rgb(245, 192, 68),
+            BuildingKind::WaterExtractor => Color32::from_rgb(46, 152, 214),
+            BuildingKind::OilExtractor => Color32::from_rgb(64, 92, 128),
+            BuildingKind::ResourceWellPressurizer => Color32::from_rgb(84, 148, 178),
+            BuildingKind::ResourceWellExtractor => Color32::from_rgb(56, 178, 196),
             BuildingKind::Smelter | BuildingKind::Foundry => Color32::from_rgb(196, 86, 68),
             BuildingKind::Constructor => Color32::from_rgb(66, 130, 198),
             BuildingKind::Assembler => Color32::from_rgb(118, 96, 204),
+            BuildingKind::Manufacturer => Color32::from_rgb(156, 88, 208),
+            BuildingKind::Packager => Color32::from_rgb(84, 168, 142),
+            BuildingKind::Refinery => Color32::from_rgb(198, 114, 72),
+            BuildingKind::Blender => Color32::from_rgb(72, 166, 196),
+            BuildingKind::ParticleAccelerator => Color32::from_rgb(176, 84, 156),
+            BuildingKind::Converter => Color32::from_rgb(142, 112, 224),
+            BuildingKind::QuantumEncoder => Color32::from_rgb(96, 196, 232),
             BuildingKind::Splitter => Color32::from_rgb(56, 168, 168),
             BuildingKind::Merger => Color32::from_rgb(176, 108, 186),
-            BuildingKind::StorageContainer => Color32::from_rgb(76, 164, 104),
+            BuildingKind::StorageContainer | BuildingKind::IndustrialStorageContainer => {
+                Color32::from_rgb(76, 164, 104)
+            }
+            BuildingKind::PipelineJunctionCross => Color32::from_rgb(44, 184, 212),
+            BuildingKind::PipelinePumpMk1 => Color32::from_rgb(64, 168, 214),
+            BuildingKind::PipelinePumpMk2 => Color32::from_rgb(86, 142, 245),
+            BuildingKind::FluidBuffer | BuildingKind::IndustrialFluidBuffer => {
+                Color32::from_rgb(48, 138, 184)
+            }
             BuildingKind::BiomassBurner => Color32::from_rgb(154, 178, 62),
             BuildingKind::PowerPoleMk1 => Color32::from_rgb(232, 196, 68),
         };
@@ -2264,16 +3190,32 @@ impl PlannerApp {
             let port_r = (self.px_per_m * 0.22).clamp(1.6, 4.5);
             for p in b.world_ports() {
                 let sp = self.world_to_screen(rect, p.x, p.y);
-                let p_col = match p.kind {
-                    PortKind::Input => Color32::from_rgb(88, 224, 130),
-                    PortKind::Output => Color32::from_rgb(250, 152, 68),
-                };
-                painter.circle_filled(sp, port_r, p_col);
+                match p.medium {
+                    PortMedium::Belt => {
+                        let p_col = match p.kind {
+                            PortKind::Input => Color32::from_rgb(88, 224, 130),
+                            PortKind::Output | PortKind::Bidirectional => {
+                                Color32::from_rgb(250, 152, 68)
+                            }
+                        };
+                        painter.circle_filled(sp, port_r, p_col);
+                    }
+                    PortMedium::Pipe => {
+                        // Hollow metallic ring flange clearly marking a Pipe port
+                        let ring_col = match p.kind {
+                            PortKind::Input => Color32::from_rgb(56, 214, 245),
+                            PortKind::Output => Color32::from_rgb(104, 164, 255),
+                            PortKind::Bidirectional => Color32::from_rgb(72, 224, 232),
+                        };
+                        painter.circle_filled(sp, port_r + 0.6, Color32::from_rgb(14, 24, 34));
+                        painter.circle_stroke(sp, port_r + 0.6, Stroke::new(1.8_f32, ring_col));
+                    }
+                }
                 if let Some(hp) = hovered_port {
                     if (hp.x - p.x).abs() < 0.05 && (hp.y - p.y).abs() < 0.05 {
                         painter.circle_stroke(
                             sp,
-                            port_r + 3.0,
+                            port_r + 3.2,
                             Stroke::new(1.8_f32, Color32::WHITE),
                         );
                     }
@@ -2286,7 +3228,12 @@ impl PlannerApp {
             let font_size = (self.px_per_m * 0.85).clamp(10.0, 13.5);
             if matches!(
                 b.kind,
-                BuildingKind::Splitter | BuildingKind::Merger | BuildingKind::PowerPoleMk1
+                BuildingKind::Splitter
+                    | BuildingKind::Merger
+                    | BuildingKind::PipelineJunctionCross
+                    | BuildingKind::PipelinePumpMk1
+                    | BuildingKind::PipelinePumpMk2
+                    | BuildingKind::PowerPoleMk1
             ) {
                 painter.text(
                     center,
@@ -2330,6 +3277,14 @@ fn belt_color(tier: BeltTier) -> Color32 {
         BeltTier::Mk3 => Color32::from_rgb(245, 196, 81),
         BeltTier::Mk4 => Color32::from_rgb(196, 128, 245),
         BeltTier::Mk5 => Color32::from_rgb(245, 108, 122),
+        BeltTier::Mk6 => Color32::from_rgb(255, 224, 138),
+    }
+}
+
+fn pipe_color(tier: PipeTier) -> Color32 {
+    match tier {
+        PipeTier::Mk1 => Color32::from_rgb(42, 198, 224),
+        PipeTier::Mk2 => Color32::from_rgb(78, 152, 255),
     }
 }
 
@@ -2358,9 +3313,34 @@ fn find_belt_segment_near(
     best.map(|(_, id, idx)| (id, idx))
 }
 
-fn belt_endpoint_near(belt: &BeltSegment, wx: f32, wy: f32, max_dist: f32) -> Option<bool> {
-    let first = belt.points.first()?;
-    let last = belt.points.last()?;
+fn find_pipe_near(pipes: &[PipeSegment], wx: f32, wy: f32, max_dist: f32) -> Option<u64> {
+    find_pipe_segment_near(pipes, wx, wy, max_dist).map(|(id, _)| id)
+}
+
+fn find_pipe_segment_near(
+    pipes: &[PipeSegment],
+    wx: f32,
+    wy: f32,
+    max_dist: f32,
+) -> Option<(u64, usize)> {
+    let p = Vec2::new(wx, wy);
+    let mut best: Option<(f32, u64, usize)> = None;
+    for pipe in pipes {
+        for (idx, win) in pipe.points.windows(2).enumerate() {
+            let a = Vec2::new(win[0][0], win[0][1]);
+            let b = Vec2::new(win[1][0], win[1][1]);
+            let d = dist_point_to_segment(p, a, b);
+            if d <= max_dist && best.as_ref().map_or(true, |(bd, _, _)| d < *bd) {
+                best = Some((d, pipe.id, idx));
+            }
+        }
+    }
+    best.map(|(_, id, idx)| (id, idx))
+}
+
+fn points_endpoint_near(points: &[[f32; 2]], wx: f32, wy: f32, max_dist: f32) -> Option<bool> {
+    let first = points.first()?;
+    let last = points.last()?;
     let d_start = ((first[0] - wx).powi(2) + (first[1] - wy).powi(2)).sqrt();
     let d_end = ((last[0] - wx).powi(2) + (last[1] - wy).powi(2)).sqrt();
     if d_start <= max_dist && d_start <= d_end {
