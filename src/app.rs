@@ -8,7 +8,7 @@ use crate::game_data::{
 };
 use crate::icons::{IconCache, IconKey};
 use crate::optimizer::{
-    preset_configs, solve_and_generate, OptimizationResult, OptimizerConfig,
+    best_allowed_miner, preset_configs, solve_and_generate, OptimizationResult, OptimizerConfig,
 };
 use crate::router::{
     find_conduit_collinear_overlaps, find_conduit_crossings, route_conduit, slide_belt_segment,
@@ -1042,6 +1042,14 @@ impl PlannerApp {
                         if ui.checkbox(&mut enabled, kind.label()).changed() {
                             if enabled {
                                 self.opt_config.allowed_buildings.insert(kind);
+                                if kind.is_miner() {
+                                    let miner_rate =
+                                        self.opt_config.node_purity.extractor_rate(kind);
+                                    let min_belt = BeltTier::min_for_rate(miner_rate);
+                                    if self.opt_config.max_belt < min_belt {
+                                        self.opt_config.max_belt = min_belt;
+                                    }
+                                }
                             } else {
                                 self.opt_config.allowed_buildings.remove(&kind);
                             }
@@ -1066,6 +1074,14 @@ impl PlannerApp {
                         if ui.checkbox(&mut enabled, kind.label()).changed() {
                             if enabled {
                                 self.opt_config.allowed_buildings.insert(kind);
+                                if kind.is_miner() {
+                                    let miner_rate =
+                                        self.opt_config.node_purity.extractor_rate(kind);
+                                    let min_belt = BeltTier::min_for_rate(miner_rate);
+                                    if self.opt_config.max_belt < min_belt {
+                                        self.opt_config.max_belt = min_belt;
+                                    }
+                                }
                             } else {
                                 self.opt_config.allowed_buildings.remove(&kind);
                             }
@@ -1092,6 +1108,33 @@ impl PlannerApp {
                     ui.selectable_value(&mut self.opt_config.max_belt, b, b.label());
                 }
             });
+
+        if let Some(active_miner) = best_allowed_miner(&self.opt_config.allowed_buildings) {
+            let miner_out = self.opt_config.node_purity.extractor_rate(active_miner);
+            let belt_cap = self.opt_config.max_belt.capacity_per_min();
+            if miner_out > belt_cap + 0.01 {
+                let needed = BeltTier::min_for_rate(miner_out);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({:.0}/m) capped by {} ({:.0}/m)",
+                            active_miner.short_label(),
+                            miner_out,
+                            self.opt_config.max_belt.short_label(),
+                            belt_cap
+                        ))
+                        .size(11.0)
+                        .color(Color32::from_rgb(245, 185, 80)),
+                    );
+                    if ui
+                        .small_button(format!("Set {}", needed.short_label()))
+                        .clicked()
+                    {
+                        self.opt_config.max_belt = needed;
+                    }
+                });
+            }
+        }
 
         egui::ComboBox::from_id_salt("opt_pipe_combo")
             .selected_text(format!("Max Pipe: {}", self.opt_config.max_pipe.short_label()))
@@ -1135,6 +1178,34 @@ impl PlannerApp {
                         .size(11.0)
                         .color(Color32::from_rgb(155, 168, 188)),
                 );
+                if let Some(active_miner) =
+                    best_allowed_miner(&self.opt_config.allowed_buildings)
+                {
+                    let miner_out = self.opt_config.node_purity.extractor_rate(active_miner);
+                    let belt_cap = self.opt_config.max_belt.capacity_per_min();
+                    let max_oc = ((belt_cap / miner_out) * 100.0).clamp(1.0, 250.0);
+                    if max_oc < 249.99 {
+                        let oc_belt = BeltTier::min_for_rate(miner_out * 2.5);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} OC capped at {:.0}% by {} belt",
+                                    active_miner.short_label(),
+                                    max_oc,
+                                    self.opt_config.max_belt.short_label()
+                                ))
+                                .size(11.0)
+                                .color(Color32::from_rgb(245, 185, 80)),
+                            );
+                            if ui
+                                .small_button(format!("Set {} (250% OC)", oc_belt.short_label()))
+                                .clicked()
+                            {
+                                self.opt_config.max_belt = oc_belt;
+                            }
+                        });
+                    }
+                }
             });
         }
         ui.checkbox(
@@ -2652,7 +2723,7 @@ impl PlannerApp {
                 });
 
                 ui.label(
-                    egui::RichText::new("Click a material to select it · Shift+Click to add immediately")
+                    egui::RichText::new("Click a material to select it · Shift+Click to add it and keep picking")
                         .size(11.0)
                         .color(Color32::from_rgb(142, 158, 180)),
                 );
@@ -2747,8 +2818,18 @@ impl PlannerApp {
                 } else {
                     self.opt_config.targets.push((item, self.opt_new_rate));
                 }
+                self.status_msg = Some((
+                    format!(
+                        "Added {:.0}{} {} to Target Outputs.",
+                        self.opt_new_rate,
+                        item.unit_suffix(),
+                        item.label()
+                    ),
+                    false,
+                ));
+            } else {
+                open = false;
             }
-            open = false;
         }
         self.show_item_picker = open;
     }

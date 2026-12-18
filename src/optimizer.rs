@@ -30,6 +30,10 @@ impl Default for OptimizerConfig {
     fn default() -> Self {
         let mut allowed = HashSet::new();
         for b in BuildingKind::OPTIMIZER_MACHINES {
+            // Default to Miner Mk.1 for starter factories; users enable Miner Mk.2 / Mk.3 as unlocked.
+            if matches!(b, BuildingKind::MinerMk2 | BuildingKind::MinerMk3) {
+                continue;
+            }
             allowed.insert(b);
         }
         Self {
@@ -221,34 +225,85 @@ pub fn preset_configs(
     ]
 }
 
-fn best_allowed_miner(
-    allowed: &HashSet<BuildingKind>,
-    rate: f32,
-    purity: NodePurity,
-    max_belt: BeltTier,
-) -> Option<BuildingKind> {
-    let candidates = [
-        BuildingKind::MinerMk1,
-        BuildingKind::MinerMk2,
+/// Picks the highest enabled Miner tier (`Miner Mk.3` > `Miner Mk.2` > `Miner Mk.1`).
+pub fn best_allowed_miner(allowed: &HashSet<BuildingKind>) -> Option<BuildingKind> {
+    for kind in [
         BuildingKind::MinerMk3,
-    ];
-    let mut best: Option<(usize, f32, BuildingKind)> = None;
-    for kind in candidates {
-        if !allowed.contains(&kind) {
-            continue;
-        }
-        let eff_cap = purity.extractor_rate(kind).min(max_belt.capacity_per_min());
-        let count = (rate / eff_cap.max(1.0)).ceil().max(1.0) as usize;
-        let mw = count as f32 * kind.base_power_mw();
-        let better = match best {
-            None => true,
-            Some((bc, bmw, _)) => count < bc || (count == bc && mw < bmw),
-        };
-        if better {
-            best = Some((count, mw, kind));
+        BuildingKind::MinerMk2,
+        BuildingKind::MinerMk1,
+    ] {
+        if allowed.contains(&kind) {
+            return Some(kind);
         }
     }
-    best.map(|(_, _, k)| k)
+    None
+}
+
+fn push_miner_belt_cap_warning(
+    building: BuildingKind,
+    base_out: f32,
+    cfg: &OptimizerConfig,
+    warnings: &mut Vec<String>,
+) {
+    if !building.is_miner() {
+        return;
+    }
+    let belt_cap = cfg.max_belt.capacity_per_min();
+    if base_out > belt_cap + 0.01 {
+        let needed = BeltTier::min_for_rate(base_out);
+        let msg = format!(
+            "{} outputs {:.0}/m on {}, capped to {:.0}/m by Max Belt ({}). Raise Max Belt to {} for full speed.",
+            building.label(),
+            base_out,
+            cfg.node_purity.label(),
+            belt_cap,
+            cfg.max_belt.short_label(),
+            needed.short_label(),
+        );
+        if !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    }
+}
+
+/// Warns when the Max Belt limit prevents merging several miners into fewer overclocked ones
+/// (a single miner has one output belt, so its overclocked output can never exceed Max Belt).
+fn push_miner_oc_belt_warning(
+    building: BuildingKind,
+    base_out: f32,
+    total_rate: f32,
+    count: usize,
+    cfg: &OptimizerConfig,
+    warnings: &mut Vec<String>,
+) {
+    if !cfg.use_overclock || !building.is_miner() || count < 2 || base_out <= 0.0 {
+        return;
+    }
+    let belt_cap = cfg.max_belt.capacity_per_min();
+    let max_clock = ((belt_cap / base_out) * 100.0).clamp(1.0, 250.0);
+    if max_clock >= 249.99 {
+        return;
+    }
+    let ideal_count = (total_rate / (base_out * 2.5)).ceil().max(1.0) as usize;
+    if ideal_count >= count {
+        return;
+    }
+    let per_miner = total_rate / ideal_count as f32;
+    let needed = BeltTier::min_for_rate(per_miner);
+    let msg = format!(
+        "{} overclock is capped at {:.0}% by Max Belt {} ({:.0}/m): using {} miners instead of {} at {:.0}%. Raise Max Belt to {} to merge them.",
+        building.label(),
+        max_clock,
+        cfg.max_belt.short_label(),
+        belt_cap,
+        count,
+        ideal_count,
+        (per_miner / base_out) * 100.0,
+        needed.short_label(),
+    );
+    if !warnings.contains(&msg) {
+        warnings.push(msg);
+    }
 }
 
 fn miner_recipe_for_ore(ore: ItemId) -> Option<RecipeId> {
@@ -272,17 +327,16 @@ fn miner_recipe_for_ore(ore: ItemId) -> Option<RecipeId> {
 
 fn extractor_for_raw_resource(
     item: ItemId,
-    rate: f32,
+    _rate: f32,
     cfg: &OptimizerConfig,
 ) -> Result<(RecipeId, BuildingKind, f32, Option<NodePurity>), String> {
     let rid = miner_recipe_for_ore(item)
         .ok_or_else(|| format!("No extractor recipe configured for {}.", item.label()))?;
     if item.is_raw_ore() {
-        let miner = best_allowed_miner(&cfg.allowed_buildings, rate, cfg.node_purity, cfg.max_belt)
-            .ok_or_else(|| {
-                "This chain requires a Miner (Mk.1/Mk.2/Mk.3), which is disabled in Allowed Buildings."
-                    .to_string()
-            })?;
+        let miner = best_allowed_miner(&cfg.allowed_buildings).ok_or_else(|| {
+            "This chain requires a Miner (Mk.1/Mk.2/Mk.3), which is disabled in Allowed Buildings."
+                .to_string()
+        })?;
         let base_out = cfg.node_purity.extractor_rate(miner);
         Ok((rid, miner, base_out, Some(cfg.node_purity)))
     } else if item == ItemId::Water {
@@ -498,25 +552,29 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         let mut pg_list = Vec::new();
         for &(item, rate) in layer {
             let (recipe_id, building, base_out, purity) = if item.is_raw_resource() {
-                extractor_for_raw_resource(item, rate, cfg)?
+                let res = extractor_for_raw_resource(item, rate, cfg)?;
+                push_miner_belt_cap_warning(res.1, res.2, cfg, &mut warnings);
+                res
             } else {
                 let rec = default_recipe_for_item(item, cfg.use_cast_screw).expect("recipe exists");
                 (rec.id, rec.building, rec.output.1, None)
             };
 
-            let exact = rate / base_out;
-            let count = exact.ceil().max(1.0) as usize;
-            let clock_pct = if cfg.underclock_symmetric {
-                ((exact / count as f32) * 100.0).clamp(1.0, 100.0)
-            } else {
-                100.0
-            };
             let max_clock_pct = if building.is_miner() {
-                ((cfg.max_belt.capacity_per_min() / base_out) * 100.0).clamp(100.0, 250.0)
+                ((cfg.max_belt.capacity_per_min() / base_out) * 100.0).clamp(1.0, 250.0)
             } else if building.is_extractor() {
-                ((cfg.max_pipe.capacity_per_min() / base_out) * 100.0).clamp(100.0, 250.0)
+                ((cfg.max_pipe.capacity_per_min() / base_out) * 100.0).clamp(1.0, 250.0)
             } else {
                 250.0
+            };
+            let cap_clock_100 = max_clock_pct.clamp(1.0, 100.0);
+            let eff_cap_100 = base_out * (cap_clock_100 / 100.0);
+            let exact = rate / base_out;
+            let count = (rate / eff_cap_100.max(0.01)).ceil().max(1.0) as usize;
+            let clock_pct = if cfg.underclock_symmetric {
+                ((exact / count as f32) * 100.0).clamp(1.0, cap_clock_100)
+            } else {
+                cap_clock_100
             };
 
             let (mw, mh) = building.size_m();
@@ -558,26 +616,39 @@ pub fn solve_and_generate(cfg: &OptimizerConfig) -> Result<OptimizationResult, S
         order.sort_by(|&(l1, g1), &(l2, g2)| {
             let a = &planned_layers[l1][g1];
             let b = &planned_layers[l2][g2];
-            let a_miner = a.building.is_extractor();
-            let b_miner = b.building.is_extractor();
-            b_miner
-                .cmp(&a_miner)
+            b.building
+                .is_miner()
+                .cmp(&a.building.is_miner())
+                .then_with(|| b.building.is_extractor().cmp(&a.building.is_extractor()))
                 .then_with(|| production_priority(b.building).cmp(&production_priority(a.building)))
                 .then_with(|| b.rate.total_cmp(&a.rate))
         });
 
         for (li, gi) in order {
             let pg = &mut planned_layers[li][gi];
-            if let Some((new_count, new_clocks, spent)) =
-                allocate_overclock_for_group(pg.exact, pg.max_clock_pct, rem_shards)
-            {
-                pg.count = new_count;
-                pg.clocks = new_clocks;
-                pg.shards = spent;
-                pg.group_w = new_count as f32 * pg.slot_w;
-                if let Some(ref mut rem) = rem_shards {
-                    *rem = rem.saturating_sub(spent);
+            if pg.max_clock_pct > 100.01 {
+                if let Some((new_count, new_clocks, spent)) =
+                    allocate_overclock_for_group(pg.exact, pg.max_clock_pct, rem_shards)
+                {
+                    pg.count = new_count;
+                    pg.clocks = new_clocks;
+                    pg.shards = spent;
+                    pg.group_w = new_count as f32 * pg.slot_w;
+                    if let Some(ref mut rem) = rem_shards {
+                        *rem = rem.saturating_sub(spent);
+                    }
                 }
+            }
+            if pg.building.is_miner() {
+                let base_out = cfg.node_purity.extractor_rate(pg.building);
+                push_miner_oc_belt_warning(
+                    pg.building,
+                    base_out,
+                    pg.rate,
+                    pg.count,
+                    cfg,
+                    &mut warnings,
+                );
             }
         }
     }
@@ -1755,8 +1826,10 @@ fn compute_group_clocks(
     use_overclock: bool,
     budget: &mut Option<u32>,
 ) -> (usize, Vec<f32>) {
-    let base_count = exact.ceil().max(1.0) as usize;
-    if use_overclock {
+    let cap_clock_100 = max_clock_pct.clamp(1.0, 100.0);
+    let max_per_machine = (cap_clock_100 / 100.0).max(0.01);
+    let base_count = (exact / max_per_machine).ceil().max(1.0) as usize;
+    if use_overclock && max_clock_pct > 100.01 {
         if let Some((oc_count, oc_clocks, spent)) =
             allocate_overclock_for_group(exact, max_clock_pct, *budget)
         {
@@ -1767,9 +1840,9 @@ fn compute_group_clocks(
         }
     }
     let clock = if underclock_symmetric {
-        ((exact / base_count as f32) * 100.0).clamp(1.0, 100.0)
+        ((exact / base_count as f32) * 100.0).clamp(1.0, cap_clock_100)
     } else {
-        100.0
+        cap_clock_100
     };
     (base_count, vec![clock; base_count])
 }
@@ -1880,7 +1953,7 @@ fn build_planar_node(
         let (recipe, building, base_out, purity) = extractor_for_raw_resource(item, rate, cfg)?;
         let exact = rate / base_out;
         let conduit_cap = max_conduit_cap(item, cfg);
-        let max_clock = ((conduit_cap / base_out) * 100.0).clamp(100.0, 250.0);
+        let max_clock = ((conduit_cap / base_out) * 100.0).clamp(1.0, 250.0);
         let (count, clocks) = compute_group_clocks(
             exact,
             max_clock,
@@ -2021,6 +2094,71 @@ fn collect_single_trunk_items(node: &PlanarNode) -> Vec<(ItemId, f32)> {
     }
 }
 
+fn count_node_shards(node: &PlanarNode) -> (u32, u32) {
+    match node {
+        PlanarNode::External { .. } | PlanarNode::OpenInput { .. } => (0, 0),
+        PlanarNode::Stage {
+            building,
+            clocks,
+            children,
+            ..
+        } => {
+            let own: u32 = clocks.iter().map(|&c| power_shards_for_clock(c)).sum();
+            let (mut ext_sh, mut prod_sh) = if building.is_extractor() {
+                (own, 0)
+            } else {
+                (0, own)
+            };
+            for ch in children {
+                let (ce, cp) = count_node_shards(ch);
+                ext_sh += ce;
+                prod_sh += cp;
+            }
+            (ext_sh, prod_sh)
+        }
+        PlanarNode::ParallelColumns { columns, .. } => {
+            let mut ext_sh = 0;
+            let mut prod_sh = 0;
+            for col in columns {
+                let (ce, cp) = count_node_shards(col);
+                ext_sh += ce;
+                prod_sh += cp;
+            }
+            (ext_sh, prod_sh)
+        }
+        PlanarNode::HoistedDiamond {
+            feeder,
+            left,
+            right,
+            bottom_clock,
+            ..
+        } => {
+            let (fe, fp) = count_node_shards(feeder);
+            let (le, lp) = count_node_shards(left);
+            let (re, rp) = count_node_shards(right);
+            (
+                fe + le + re,
+                fp + lp + rp + power_shards_for_clock(*bottom_clock),
+            )
+        }
+    }
+}
+
+fn refund_detached_shards(
+    before: (u32, u32),
+    after: (u32, u32),
+    shards: &mut PlanarShardBudget,
+) {
+    let ext_refund = before.0.saturating_sub(after.0);
+    let prod_refund = before.1.saturating_sub(after.1);
+    if let Some(ref mut rem) = shards.miner_rem {
+        *rem = rem.saturating_add(ext_refund);
+    }
+    if let Some(ref mut rem) = shards.prod_rem {
+        *rem = rem.saturating_add(prod_refund);
+    }
+}
+
 fn detach_item_as_open_input(node: PlanarNode, target: ItemId) -> PlanarNode {
     match node {
         PlanarNode::Stage {
@@ -2105,8 +2243,12 @@ fn try_hoist_diamond(
     }
 
     if let Some((feeder_item, feeder_rate)) = chosen {
+        let left_before = count_node_shards(&left);
+        let right_before = count_node_shards(&right);
         let new_left = detach_item_as_open_input(left, feeder_item);
         let new_right = detach_item_as_open_input(right, feeder_item);
+        refund_detached_shards(left_before, count_node_shards(&new_left), shards);
+        refund_detached_shards(right_before, count_node_shards(&new_right), shards);
         let feeder = build_planar_node(feeder_item, feeder_rate, cfg, shards)?;
         return Ok(PlanarNode::HoistedDiamond {
             feeder: Box::new(feeder),
@@ -2181,7 +2323,10 @@ fn group_top_targets(
             let mut branches = Vec::with_capacity(indices.len());
             for idx in indices {
                 let (b_item, b_rate, b_node) = items[idx].take().unwrap();
-                branches.push((b_item, b_rate, detach_item_as_open_input(b_node, feeder_item)));
+                let before = count_node_shards(&b_node);
+                let detached = detach_item_as_open_input(b_node, feeder_item);
+                refund_detached_shards(before, count_node_shards(&detached), shards);
+                branches.push((b_item, b_rate, detached));
             }
             let feeder = build_planar_node(feeder_item, feeder_rate, cfg, shards)?;
             groups.push(TopPlanarGroup::SharedFeeder {
@@ -3404,7 +3549,8 @@ fn solve_planar_modular(
     demand: &BTreeMap<ItemId, f32>,
     raw_inputs: &BTreeMap<ItemId, f32>,
 ) -> Result<OptimizationResult, String> {
-    // 1. Pre-reserve shard budget for Miners first (Phase 1) so Phase 2 respects max_power_shards
+    // 1. Pre-reserve shard budget for Extractors/Miners first (Phase 1) using each
+    // resource's actual selected extractor (Miner Mk.1/Mk.2/Mk.3, Oil/Water/Well) and conduit cap.
     let mut shard_budget = if cfg.use_overclock {
         match cfg.max_power_shards {
             None => PlanarShardBudget {
@@ -3414,16 +3560,29 @@ fn solve_planar_modular(
             Some(total_shards) => {
                 let mut miner_rem = total_shards;
                 if cfg.include_miners {
-                    let base_out = cfg.node_purity.miner_mk1_rate();
-                    let max_clk = ((cfg.max_belt.capacity_per_min() / base_out) * 100.0)
-                        .clamp(100.0, 250.0);
-                    for (&item, &rate) in raw_inputs {
-                        let _ = item;
-                        let exact = rate / base_out;
-                        if let Some((_, _, spent)) =
-                            allocate_overclock_for_group(exact, max_clk, Some(miner_rem))
+                    // Prioritize ore miners first, then fluid extractors, largest rate first.
+                    let mut raw_list: Vec<(ItemId, f32)> =
+                        raw_inputs.iter().map(|(&it, &r)| (it, r)).collect();
+                    raw_list.sort_by(|a, b| {
+                        b.0.is_raw_ore()
+                            .cmp(&a.0.is_raw_ore())
+                            .then_with(|| b.1.total_cmp(&a.1))
+                    });
+                    for (item, rate) in raw_list {
+                        if let Ok((_, _, base_out, _)) =
+                            extractor_for_raw_resource(item, rate, cfg)
                         {
-                            miner_rem = miner_rem.saturating_sub(spent);
+                            let conduit_cap = max_conduit_cap(item, cfg);
+                            let max_clk =
+                                ((conduit_cap / base_out) * 100.0).clamp(1.0, 250.0);
+                            let exact = rate / base_out;
+                            if max_clk > 100.01 {
+                                if let Some((_, _, spent)) =
+                                    allocate_overclock_for_group(exact, max_clk, Some(miner_rem))
+                                {
+                                    miner_rem = miner_rem.saturating_sub(spent);
+                                }
+                            }
                         }
                     }
                 }
@@ -3748,7 +3907,7 @@ fn solve_planar_modular(
         }
     }
 
-    let mut by_recipe: BTreeMap<(u8, String, String), (RecipeId, BuildingKind, Vec<f32>)> =
+    let mut by_recipe: BTreeMap<(u8, String, String, BuildingKind), (RecipeId, BuildingKind, Vec<f32>)> =
         BTreeMap::new();
     let mut total_power_mw = 0.0_f32;
     let mut total_power_100_mw = 0.0_f32;
@@ -3758,6 +3917,10 @@ fn solve_planar_modular(
         let Some(rec_id) = b.recipe else {
             continue;
         };
+        if b.kind.is_miner() {
+            let base_out = cfg.node_purity.extractor_rate(b.kind);
+            push_miner_belt_cap_warning(b.kind, base_out, cfg, &mut warnings);
+        }
         let p_mw = power_at_clock(b.kind, b.clock_pct);
         total_power_mw += p_mw;
         total_power_100_mw += b.kind.base_power_mw();
@@ -3766,7 +3929,7 @@ fn solve_planar_modular(
         let rec_def = recipe_by_id(rec_id);
         let item_label = rec_def.output.0.label().to_string();
         let entry = by_recipe
-            .entry((tier_rank, item_label, rec_def.label.to_string()))
+            .entry((tier_rank, item_label, rec_def.label.to_string(), b.kind))
             .or_insert_with(|| (rec_id, b.kind, Vec::new()));
         entry.2.push(b.clock_pct);
     }
@@ -3775,6 +3938,18 @@ fn solve_planar_modular(
     for (_, (recipe_id, building, machine_clocks)) in by_recipe {
         let item = recipe_by_id(recipe_id).output.0;
         let machine_count = machine_clocks.len();
+        if building.is_miner() {
+            let base_out = cfg.node_purity.extractor_rate(building);
+            let total_rate: f32 = machine_clocks.iter().map(|c| base_out * c / 100.0).sum();
+            push_miner_oc_belt_warning(
+                building,
+                base_out,
+                total_rate,
+                machine_count,
+                cfg,
+                &mut warnings,
+            );
+        }
         let clock_pct = machine_clocks.iter().sum::<f32>() / machine_count.max(1) as f32;
         let power_shards = machine_clocks.iter().map(|&c| power_shards_for_clock(c)).sum();
         let power_mw = machine_clocks.iter().map(|&c| power_at_clock(building, c)).sum();
@@ -3881,7 +4056,6 @@ mod tests {
         let cfg = OptimizerConfig {
             name: "Concrete 20".to_string(),
             targets: vec![(ItemId::Concrete, 20.0)],
-            allowed_buildings: all_allowed(),
             node_purity: NodePurity::Normal,
             max_belt: BeltTier::Mk1,
             underclock_symmetric: true,
@@ -4041,7 +4215,6 @@ mod tests {
         let cfg = OptimizerConfig {
             name: "OC Belt Cap".to_string(),
             targets: vec![(ItemId::Concrete, 40.0)],
-            allowed_buildings: all_allowed(),
             node_purity: NodePurity::Normal,
             max_belt: BeltTier::Mk1,
             underclock_symmetric: true,
@@ -4213,26 +4386,34 @@ mod tests {
 
     #[test]
     fn test_miner_mk2_mk3_auto_selection() {
+        // 1. Miner Mk.1 + Mk.2 enabled -> ALWAYS uses Miner Mk.2 (even for small/planar factories)
+        let mut allowed_mk2 = all_allowed();
+        allowed_mk2.remove(&BuildingKind::MinerMk3);
         let cfg_mk2 = OptimizerConfig {
-            name: "Iron Ingot 120 Mk2".to_string(),
-            targets: vec![(ItemId::IronIngot, 120.0)],
-            allowed_buildings: all_allowed(),
+            name: "RIP 5 Mk2 Planar".to_string(),
+            targets: vec![(ItemId::ReinforcedIronPlate, 5.0)],
+            allowed_buildings: allowed_mk2,
             node_purity: NodePurity::Normal,
             max_belt: BeltTier::Mk2,
             underclock_symmetric: true,
+            allow_belt_overlap: false,
             ..Default::default()
         };
         let res_mk2 = solve_and_generate(&cfg_mk2).expect("solve mk2");
+        let mk2_miners: Vec<_> = res_mk2
+            .blueprint
+            .buildings
+            .iter()
+            .filter(|b| b.kind.is_miner())
+            .collect();
+        assert!(!mk2_miners.is_empty());
         assert!(
-            res_mk2
-                .blueprint
-                .buildings
-                .iter()
-                .any(|b| b.kind == BuildingKind::MinerMk2),
-            "Should automatically select Miner Mk.2 for 120/m on Normal node with Mk.2 belt"
+            mk2_miners.iter().all(|b| b.kind == BuildingKind::MinerMk2),
+            "All miners should be Miner Mk.2 when Mk.2 is highest enabled"
         );
-        assert_clean_layout(&res_mk2.blueprint, "Iron Ingot 120 Mk2");
+        assert_clean_layout(&res_mk2.blueprint, "RIP 5 Mk2 Planar");
 
+        // 2. Miner Mk.1 + Mk.2 + Mk.3 enabled -> ALWAYS uses Miner Mk.3
         let cfg_mk3 = OptimizerConfig {
             name: "Iron Ingot 240 Mk3".to_string(),
             targets: vec![(ItemId::IronIngot, 240.0)],
@@ -4243,15 +4424,195 @@ mod tests {
             ..Default::default()
         };
         let res_mk3 = solve_and_generate(&cfg_mk3).expect("solve mk3");
-        assert!(
-            res_mk3
-                .blueprint
-                .buildings
-                .iter()
-                .any(|b| b.kind == BuildingKind::MinerMk3),
-            "Should automatically select Miner Mk.3 for 240/m on Normal node with Mk.3 belt"
-        );
+        let mk3_miners: Vec<_> = res_mk3
+            .blueprint
+            .buildings
+            .iter()
+            .filter(|b| b.kind.is_miner())
+            .collect();
+        assert_eq!(mk3_miners.len(), 1);
+        assert_eq!(mk3_miners[0].kind, BuildingKind::MinerMk3);
         assert_clean_layout(&res_mk3.blueprint, "Iron Ingot 240 Mk3");
+
+        // 3. Miner Mk.3 with Max Belt Mk.1 -> still uses Miner Mk.3, caps clock to 25% (60/m) & warns
+        let cfg_capped = OptimizerConfig {
+            name: "Iron Ingot 120 Mk3 Capped".to_string(),
+            targets: vec![(ItemId::IronIngot, 120.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk1,
+            underclock_symmetric: true,
+            ..Default::default()
+        };
+        let res_capped = solve_and_generate(&cfg_capped).expect("solve mk3 capped");
+        let capped_miners: Vec<_> = res_capped
+            .blueprint
+            .buildings
+            .iter()
+            .filter(|b| b.kind.is_miner())
+            .collect();
+        assert_eq!(capped_miners.len(), 2);
+        assert!(capped_miners.iter().all(|b| b.kind == BuildingKind::MinerMk3));
+        assert!(capped_miners.iter().all(|b| (b.clock_pct - 25.0).abs() < 0.2));
+        assert!(
+            res_capped
+                .warnings
+                .iter()
+                .any(|w| w.contains("Miner Mk.3") && w.contains("Max Belt")),
+            "Should warn when Max Belt caps Miner Mk.3, got {:?}",
+            res_capped.warnings
+        );
+        assert_clean_layout(&res_capped.blueprint, "Iron Ingot 120 Mk3 Capped");
+    }
+
+    #[test]
+    fn test_overclock_prioritizes_miner_mk2_mk3_layered_and_planar() {
+        // 1. Planar no-overlap + Miner Mk.2 + Max Belt Mk.4 + 2 shards -> spends both shards on Miner Mk.2
+        let mut allowed_mk2 = all_allowed();
+        allowed_mk2.remove(&BuildingKind::MinerMk3);
+        let cfg_planar = OptimizerConfig {
+            name: "Concrete 80 Mk2 OC Planar".to_string(),
+            targets: vec![(ItemId::Concrete, 80.0)],
+            allowed_buildings: allowed_mk2.clone(),
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk4,
+            underclock_symmetric: true,
+            use_overclock: true,
+            max_power_shards: Some(2),
+            allow_belt_overlap: false,
+            ..Default::default()
+        };
+        let res_planar = solve_and_generate(&cfg_planar).expect("planar mk2 OC");
+        let miner_st = res_planar
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::MinerMk2)
+            .expect("Miner Mk.2 stage");
+        let cons_st = res_planar
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::Constructor)
+            .expect("Constructor stage");
+        assert_eq!(miner_st.machine_count, 1);
+        assert!((miner_st.clock_pct - 200.0).abs() < 0.2);
+        assert_eq!(miner_st.power_shards, 2);
+        assert_eq!(cons_st.power_shards, 0);
+        assert_clean_layout(&res_planar.blueprint, "Concrete 80 Mk2 OC Planar");
+
+        // 2. Planar multi-target hoist + Miner Mk.2 + 2 shards -> refunds & spends on hoisted Miner Mk.2
+        let cfg_hoist = OptimizerConfig {
+            name: "Multi Iron 240 Mk2 OC Planar".to_string(),
+            targets: vec![
+                (ItemId::IronPlate, 80.0),
+                (ItemId::IronRod, 80.0),
+                (ItemId::Screw, 160.0),
+            ],
+            allowed_buildings: allowed_mk2.clone(),
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk4,
+            underclock_symmetric: true,
+            use_overclock: true,
+            max_power_shards: Some(2),
+            allow_belt_overlap: false,
+            ..Default::default()
+        };
+        let res_hoist = solve_and_generate(&cfg_hoist).expect("hoisted mk2 OC");
+        let hoist_miner = res_hoist
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::MinerMk2)
+            .expect("hoisted Miner Mk.2");
+        assert_eq!(hoist_miner.machine_count, 1);
+        assert!((hoist_miner.clock_pct - 200.0).abs() < 0.2);
+        assert_eq!(hoist_miner.power_shards, 2);
+        assert_clean_layout(&res_hoist.blueprint, "Multi Iron 240 Mk2 OC Planar");
+
+        // 3. Layered + Miner Mk.3 + Max Belt Mk.5 + 2 shards -> spends on Miner Mk.3 first
+        let cfg_mk3 = OptimizerConfig {
+            name: "Iron Ingot 480 Mk3 OC".to_string(),
+            targets: vec![(ItemId::IronIngot, 480.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk5,
+            underclock_symmetric: true,
+            use_overclock: true,
+            max_power_shards: Some(2),
+            ..Default::default()
+        };
+        let res_mk3 = solve_and_generate(&cfg_mk3).expect("layered mk3 OC");
+        let m3 = res_mk3
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::MinerMk3)
+            .expect("Miner Mk.3 stage");
+        let sm = res_mk3
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::Smelter)
+            .expect("Smelter stage");
+        assert_eq!(m3.machine_count, 1);
+        assert!((m3.clock_pct - 200.0).abs() < 0.2);
+        assert_eq!(m3.power_shards, 2);
+        assert_eq!(sm.power_shards, 0);
+
+        // 4. Miner Mk.2 + Max Belt Mk.2 (120/m) + OC -> warns that Max Belt blocks miner overclock
+        let cfg_warn = OptimizerConfig {
+            name: "Iron Ingot 240 Mk2 Belt Blocked OC".to_string(),
+            targets: vec![(ItemId::IronIngot, 240.0)],
+            allowed_buildings: allowed_mk2,
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk2,
+            underclock_symmetric: true,
+            use_overclock: true,
+            ..Default::default()
+        };
+        let res_warn = solve_and_generate(&cfg_warn).expect("blocked OC warning");
+        assert!(
+            res_warn
+                .warnings
+                .iter()
+                .any(|w| w.contains("overclock is capped") && w.contains("Max Belt")),
+            "Expected warning about Max Belt blocking miner overclock, got {:?}",
+            res_warn.warnings
+        );
+
+        // 5. Screenshot case: Miner Mk.3 + Max Belt Mk.3 (270/m) cannot merge 450/m into 1 miner;
+        //    with Max Belt Mk.4 (480/m) it collapses to a single Miner Mk.3 @ 187.5%.
+        let mut cfg_belt3 = OptimizerConfig {
+            name: "Iron Ingot 450 Mk3".to_string(),
+            targets: vec![(ItemId::IronIngot, 450.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk3,
+            underclock_symmetric: true,
+            use_overclock: true,
+            ..Default::default()
+        };
+        let res_b3 = solve_and_generate(&cfg_belt3).expect("mk3 belt");
+        let m_b3 = res_b3
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::MinerMk3)
+            .expect("Miner Mk.3 stage");
+        assert_eq!(m_b3.machine_count, 2);
+        assert!(
+            res_b3
+                .warnings
+                .iter()
+                .any(|w| w.contains("overclock is capped") && w.contains("Mk.4")),
+            "Expected merge hint suggesting Mk.4, got {:?}",
+            res_b3.warnings
+        );
+
+        cfg_belt3.max_belt = BeltTier::Mk4;
+        let res_b4 = solve_and_generate(&cfg_belt3).expect("mk4 belt");
+        let m_b4 = res_b4
+            .stages
+            .iter()
+            .find(|s| s.building == BuildingKind::MinerMk3)
+            .expect("Miner Mk.3 stage");
+        assert_eq!(m_b4.machine_count, 1);
+        assert!((m_b4.clock_pct - 187.5).abs() < 0.2);
     }
 
     #[test]

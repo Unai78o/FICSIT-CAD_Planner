@@ -202,10 +202,6 @@ impl NodePurity {
         }
     }
 
-    pub fn miner_mk1_rate(self) -> f32 {
-        60.0 * self.multiplier()
-    }
-
     pub fn extractor_rate(self, kind: BuildingKind) -> f32 {
         match kind {
             BuildingKind::MinerMk1 => 60.0 * self.multiplier(),
