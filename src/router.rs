@@ -467,9 +467,9 @@ fn dir_allows_step(dir: Option<[f32; 2]>, from: [f32; 2], to: [f32; 2], is_end: 
     let u = [dx / len, dy / len];
     let dot = u[0] * d[0] + u[1] * d[1];
     if is_end {
-        dot < 0.7
+        dot < -0.7
     } else {
-        dot > -0.7
+        dot > 0.7
     }
 }
 
@@ -518,14 +518,16 @@ fn try_fast_orthogonal_path(
     let mid_y = ((sy + gy) * 0.5).round();
     let mid_x = ((sx + gx) * 0.5).round();
 
-    let candidates: [Vec<[f32; 2]>; 4] = [
-        vec![[sx, sy], [sx, gy], [gx, gy]],
-        vec![[sx, sy], [gx, sy], [gx, gy]],
-        vec![[sx, sy], [sx, mid_y], [gx, mid_y], [gx, gy]],
-        vec![[sx, sy], [mid_x, sy], [mid_x, gy], [gx, gy]],
+    let candidates: [(Vec<[f32; 2]>, bool); 4] = [
+        (vec![[sx, sy], [sx, gy], [gx, gy]], false),
+        (vec![[sx, sy], [gx, sy], [gx, gy]], false),
+        (vec![[sx, sy], [sx, mid_y], [gx, mid_y], [gx, gy]], true),
+        (vec![[sx, sy], [mid_x, sy], [mid_x, gy], [gx, gy]], true),
     ];
 
-    for cand in candidates {
+    let mut best: Option<(usize, u8, i32, Vec<[f32; 2]>)> = None;
+
+    for (cand, is_centered_z) in candidates {
         let mut pts = Vec::with_capacity(cand.len() + 2);
         pts.push(start.pos);
         if (start.pos[0] - start_stub[0]).abs() > 0.05 || (start.pos[1] - start_stub[1]).abs() > 0.05
@@ -548,7 +550,30 @@ fn try_fast_orthogonal_path(
         if !dir_allows_step(end.dir, simp[n - 2], simp[n - 1], true) {
             continue;
         }
+        // Reject paths with 180-degree hairpins or stubs shorter than 0.95m at directed ports
+        let seg_len = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs();
+        if start.dir.is_some() && seg_len(simp[0], simp[1]) < 0.95 {
+            continue;
+        }
+        if end.dir.is_some() && seg_len(simp[n - 2], simp[n - 1]) < 0.95 {
+            continue;
+        }
+        let mut has_reversal = false;
+        for w in simp.windows(3) {
+            let d1 = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+            let d2 = [w[2][0] - w[1][0], w[2][1] - w[1][1]];
+            let l1 = (d1[0] * d1[0] + d1[1] * d1[1]).sqrt();
+            let l2 = (d2[0] * d2[0] + d2[1] * d2[1]).sqrt();
+            if l1 > 0.05 && l2 > 0.05 && (d1[0] * d2[0] + d1[1] * d2[1]) / (l1 * l2) < -0.5 {
+                has_reversal = true;
+                break;
+            }
+        }
+        if has_reversal {
+            continue;
+        }
         let mut ok = true;
+        let mut total_len = 0.0_f32;
         for win in simp.windows(2) {
             let a = win[0];
             let b = win[1];
@@ -556,6 +581,7 @@ fn try_fast_orthogonal_path(
                 ok = false;
                 break;
             }
+            total_len += seg_len(a, b);
             if any_segment_clips_building_refs(a, b, &local_blds)
                 || segment_touches_existing_paths(a, b, &local_paths)
                 || segment_touches_reserved(a, b, reserved_cells, own_exempt)
@@ -565,10 +591,20 @@ fn try_fast_orthogonal_path(
             }
         }
         if ok {
-            return Some(simp);
+            let bends = simp.len();
+            // Prefer centered Z-bend on tie (e.g. symmetric S-bend between parallel rows)
+            let tie_pref = if is_centered_z { 0_u8 } else { 1_u8 };
+            let len_key = (total_len * 10.0).round() as i32;
+            let is_better = match &best {
+                None => true,
+                Some((bb, bt, bl, _)) => (bends, len_key, tie_pref) < (*bb, *bl, *bt),
+            };
+            if is_better {
+                best = Some((bends, tie_pref, len_key, simp));
+            }
         }
     }
-    None
+    best.map(|(_, _, _, path)| path)
 }
 
 const MAX_GRID_CELLS: usize = 200_000;
@@ -591,6 +627,7 @@ fn run_windowed_route(
     gx: i32,
     gy: i32,
     start_dir_idx: u8,
+    end_in_dir_idx: u8,
     buildings: &[PlacedBuilding],
     existing_paths: &[&[[f32; 2]]],
     reserved_cells: &HashSet<(i32, i32)>,
@@ -625,6 +662,7 @@ fn run_windowed_route(
         gx,
         gy,
         start_dir_idx,
+        end_in_dir_idx,
         &local_buildings,
         policy,
         high_crossing_penalty,
@@ -698,6 +736,10 @@ pub fn route_conduit_with_reservations(
     }
 
     let start_dir_idx = start.dir.and_then(dir_to_idx).unwrap_or(4);
+    let end_in_dir_idx = end
+        .dir
+        .and_then(|d| dir_to_idx([-d[0], -d[1]]))
+        .unwrap_or(4);
 
     let local_pad = if allow_overlap { 20 } else { 44 };
     let local_bounds = [
@@ -748,6 +790,7 @@ pub fn route_conduit_with_reservations(
             gx,
             gy,
             start_dir_idx,
+            end_in_dir_idx,
             buildings,
             existing_paths,
             reserved_cells,
@@ -1049,6 +1092,7 @@ fn run_astar(
     gx: i32,
     gy: i32,
     start_dir_idx: u8,
+    end_in_dir_idx: u8,
     buildings: &[&PlacedBuilding],
     policy: OverlapPolicy,
     high_crossing_penalty: bool,
@@ -1190,6 +1234,9 @@ fn run_astar(
 
             let mut step_cost = 10_i32;
             if cur.dir != 4 && cur.dir != ndir {
+                step_cost += 12;
+            }
+            if is_goal && end_in_dir_idx < 4 && ndir != end_in_dir_idx {
                 step_cost += 12;
             }
 
@@ -1695,5 +1742,76 @@ mod tests {
         for win in pts.windows(2) {
             assert!(!any_segment_clips_buildings(win[0], win[1], &buildings));
         }
+    }
+
+    #[test]
+    fn test_splitter_horizontal_to_machine_north_is_single_clean_bend() {
+        // Reproduces Concrete preset (SPL West/East -> Constructor North) and
+        // Particle Accelerator manifold (SPL East -> PA North): must be 1 single 90° bend (3 pts),
+        // never a 3-bend staircase.
+        let buildings = vec![
+            PlacedBuilding {
+                id: 1,
+                kind: BuildingKind::Splitter,
+                x: 20.0,
+                y: 34.0,
+                rotation: Rotation::Deg0,
+                recipe: None,
+                clock_pct: 100.0,
+                node_purity: None,
+            },
+            PlacedBuilding {
+                id: 2,
+                kind: BuildingKind::Constructor,
+                x: 15.0,
+                y: 45.0,
+                rotation: Rotation::Deg0,
+                recipe: None,
+                clock_pct: 100.0,
+                node_purity: None,
+            },
+            PlacedBuilding {
+                id: 3,
+                kind: BuildingKind::Constructor,
+                x: 25.0,
+                y: 45.0,
+                rotation: Rotation::Deg0,
+                recipe: None,
+                clock_pct: 100.0,
+                node_purity: None,
+            },
+        ];
+
+        // West port of SPL -> North port of left Constructor
+        let left_pts = route_conduit(
+            PortAnchor::directed([18.0, 34.0], [-1.0, 0.0]),
+            PortAnchor::directed([15.0, 40.0], [0.0, -1.0]),
+            &buildings,
+            &[],
+            false,
+        );
+        assert_orthogonal(&left_pts);
+        assert_eq!(
+            left_pts.len(),
+            3,
+            "SPL West -> Constructor North must be a clean 1-bend L-path, got {:?}",
+            left_pts
+        );
+
+        // East port of SPL -> North port of right Constructor
+        let right_pts = route_conduit(
+            PortAnchor::directed([22.0, 34.0], [1.0, 0.0]),
+            PortAnchor::directed([25.0, 40.0], [0.0, -1.0]),
+            &buildings,
+            &[],
+            false,
+        );
+        assert_orthogonal(&right_pts);
+        assert_eq!(
+            right_pts.len(),
+            3,
+            "SPL East -> Constructor North must be a clean 1-bend L-path, got {:?}",
+            right_pts
+        );
     }
 }
