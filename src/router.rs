@@ -573,6 +573,16 @@ fn try_fast_orthogonal_path(
 
 const MAX_GRID_CELLS: usize = 200_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlapPolicy {
+    /// Forbid touching any existing conduit (0 crossings, 0 collinear overlaps).
+    StrictNoTouch,
+    /// Allow clean perpendicular crossings (penalized), but strictly forbid collinear stacking.
+    NoCollinear,
+    /// Allow both crossings and collinear (emergency fallback only).
+    Relaxed,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_windowed_route(
     bounds: [i32; 4],
@@ -585,7 +595,7 @@ fn run_windowed_route(
     existing_paths: &[&[[f32; 2]]],
     reserved_cells: &HashSet<(i32, i32)>,
     own_exempt: &HashSet<(i32, i32)>,
-    strict_no_overlap: bool,
+    policy: OverlapPolicy,
     high_crossing_penalty: bool,
 ) -> Option<Vec<[f32; 2]>> {
     let bmin_x = bounds[0] as f32 - 4.0;
@@ -616,7 +626,7 @@ fn run_windowed_route(
         gy,
         start_dir_idx,
         &local_buildings,
-        strict_no_overlap,
+        policy,
         high_crossing_penalty,
     )
 }
@@ -696,6 +706,13 @@ pub fn route_conduit_with_reservations(
         sy.min(gy) - local_pad,
         sy.max(gy) + local_pad,
     ];
+    let mid_pad = 110;
+    let mid_bounds = [
+        sx.min(gx) - mid_pad,
+        sx.max(gx) + mid_pad,
+        sy.min(gy) - mid_pad,
+        sy.max(gy) + mid_pad,
+    ];
 
     let full_bounds = || {
         let mut min_x = sx.min(gx);
@@ -723,101 +740,44 @@ pub fn route_conduit_with_reservations(
         [min_x - pad, max_x + pad, min_y - pad, max_y + pad]
     };
 
+    let route_pass = |bounds: [i32; 4], policy: OverlapPolicy, high_pen: bool| {
+        run_windowed_route(
+            bounds,
+            sx,
+            sy,
+            gx,
+            gy,
+            start_dir_idx,
+            buildings,
+            existing_paths,
+            reserved_cells,
+            &own_exempt,
+            policy,
+            high_pen,
+        )
+    };
+
     let grid_path = if allow_overlap {
-        run_windowed_route(
-            local_bounds,
-            sx,
-            sy,
-            gx,
-            gy,
-            start_dir_idx,
-            buildings,
-            existing_paths,
-            reserved_cells,
-            &own_exempt,
-            false,
-            false,
-        )
-        .or_else(|| {
-            run_windowed_route(
-                full_bounds(),
-                sx,
-                sy,
-                gx,
-                gy,
-                start_dir_idx,
-                buildings,
-                existing_paths,
-                reserved_cells,
-                &own_exempt,
-                false,
-                false,
-            )
-        })
+        route_pass(local_bounds, OverlapPolicy::NoCollinear, false)
+            .or_else(|| route_pass(mid_bounds, OverlapPolicy::NoCollinear, false))
+            .or_else(|| route_pass(local_bounds, OverlapPolicy::Relaxed, false))
+            .or_else(|| {
+                let fb = full_bounds();
+                route_pass(fb, OverlapPolicy::NoCollinear, false)
+                    .or_else(|| route_pass(fb, OverlapPolicy::Relaxed, false))
+            })
     } else {
-        run_windowed_route(
-            local_bounds,
-            sx,
-            sy,
-            gx,
-            gy,
-            start_dir_idx,
-            buildings,
-            existing_paths,
-            reserved_cells,
-            &own_exempt,
-            true,
-            true,
-        )
-        .or_else(|| {
-            let fb = full_bounds();
-            run_windowed_route(
-                fb,
-                sx,
-                sy,
-                gx,
-                gy,
-                start_dir_idx,
-                buildings,
-                existing_paths,
-                reserved_cells,
-                &own_exempt,
-                true,
-                true,
-            )
+        route_pass(local_bounds, OverlapPolicy::StrictNoTouch, true)
+            .or_else(|| route_pass(mid_bounds, OverlapPolicy::StrictNoTouch, true))
+            .or_else(|| route_pass(local_bounds, OverlapPolicy::NoCollinear, true))
+            .or_else(|| route_pass(mid_bounds, OverlapPolicy::NoCollinear, true))
             .or_else(|| {
-                run_windowed_route(
-                    local_bounds,
-                    sx,
-                    sy,
-                    gx,
-                    gy,
-                    start_dir_idx,
-                    buildings,
-                    existing_paths,
-                    reserved_cells,
-                    &own_exempt,
-                    false,
-                    true,
-                )
+                let fb = full_bounds();
+                route_pass(fb, OverlapPolicy::StrictNoTouch, true)
+                    .or_else(|| route_pass(fb, OverlapPolicy::NoCollinear, true))
+                    .or_else(|| route_pass(local_bounds, OverlapPolicy::Relaxed, true))
+                    .or_else(|| route_pass(fb, OverlapPolicy::Relaxed, true))
             })
-            .or_else(|| {
-                run_windowed_route(
-                    fb,
-                    sx,
-                    sy,
-                    gx,
-                    gy,
-                    start_dir_idx,
-                    buildings,
-                    existing_paths,
-                    reserved_cells,
-                    &own_exempt,
-                    false,
-                    true,
-                )
-            })
-        })
     };
 
     let mut raw_points: Vec<[f32; 2]> = Vec::new();
@@ -829,19 +789,51 @@ pub fn route_conduit_with_reservations(
     if let Some(grid_path) = grid_path {
         if let Some(&first_g) = grid_path.first() {
             if (start_stub[0] - first_g[0]).abs() > 0.05 && (start_stub[1] - first_g[1]).abs() > 0.05 {
-                raw_points.push([first_g[0], start_stub[1]]);
+                let c1 = [first_g[0], start_stub[1]];
+                let c2 = [start_stub[0], first_g[1]];
+                if !any_segment_clips_buildings(start_stub, c1, buildings)
+                    && !any_segment_clips_buildings(c1, first_g, buildings)
+                {
+                    raw_points.push(c1);
+                } else {
+                    raw_points.push(c2);
+                }
             }
         }
         raw_points.extend(grid_path);
         if let Some(&last_g) = raw_points.last() {
             if (last_g[0] - end_stub[0]).abs() > 0.05 && (last_g[1] - end_stub[1]).abs() > 0.05 {
-                raw_points.push([end_stub[0], last_g[1]]);
+                let c1 = [end_stub[0], last_g[1]];
+                let c2 = [last_g[0], end_stub[1]];
+                if !any_segment_clips_buildings(last_g, c1, buildings)
+                    && !any_segment_clips_buildings(c1, end_stub, buildings)
+                {
+                    raw_points.push(c1);
+                } else {
+                    raw_points.push(c2);
+                }
             }
         }
     } else {
-        let mid_y = ((start_stub[1] + end_stub[1]) * 0.5).round();
-        raw_points.push([start_stub[0], mid_y]);
-        raw_points.push([end_stub[0], mid_y]);
+        // Emergency fallback: route around the factory's outer X perimeter so we never clip buildings.
+        let mut min_bx = start_stub[0].min(end_stub[0]);
+        let mut max_bx = start_stub[0].max(end_stub[0]);
+        for b in buildings {
+            let (bx0, _, bx1, _) = b.bounds();
+            min_bx = min_bx.min(bx0);
+            max_bx = max_bx.max(bx1);
+        }
+        let left_x = (min_bx - 6.0).floor();
+        let right_x = (max_bx + 6.0).ceil();
+        let left_cost = (start_stub[0] - left_x).abs() + (end_stub[0] - left_x).abs();
+        let right_cost = (start_stub[0] - right_x).abs() + (end_stub[0] - right_x).abs();
+        let side_x = if left_cost <= right_cost {
+            left_x
+        } else {
+            right_x
+        };
+        raw_points.push([side_x, start_stub[1]]);
+        raw_points.push([side_x, end_stub[1]]);
     }
 
     if (end_stub[0] - end.pos[0]).abs() > 0.05 || (end_stub[1] - end.pos[1]).abs() > 0.05 {
@@ -990,12 +982,10 @@ impl FlatGrid {
                     if x1 < min_x || x0 > max_x {
                         continue;
                     }
-                    let gy = ((y - min_y) / step) as usize;
-                    if gy >= height {
-                        continue;
-                    }
-                    for gx in world_to_gx_lo(x0.max(min_x))..=world_to_gx_hi(x1.min(max_x)) {
-                        belt_occ[gy * width + gx] |= 1;
+                    for gy in world_to_gy_lo(y)..=world_to_gy_hi(y) {
+                        for gx in world_to_gx_lo(x0.max(min_x))..=world_to_gx_hi(x1.min(max_x)) {
+                            belt_occ[gy * width + gx] |= 1;
+                        }
                     }
                 } else if vert {
                     let x = a[0].round() as i32;
@@ -1007,12 +997,10 @@ impl FlatGrid {
                     if y1 < min_y || y0 > max_y {
                         continue;
                     }
-                    let gx = ((x - min_x) / step) as usize;
-                    if gx >= width {
-                        continue;
-                    }
-                    for gy in world_to_gy_lo(y0.max(min_y))..=world_to_gy_hi(y1.min(max_y)) {
-                        belt_occ[gy * width + gx] |= 2;
+                    for gx in world_to_gx_lo(x)..=world_to_gx_hi(x) {
+                        for gy in world_to_gy_lo(y0.max(min_y))..=world_to_gy_hi(y1.min(max_y)) {
+                            belt_occ[gy * width + gx] |= 2;
+                        }
                     }
                 }
             }
@@ -1062,7 +1050,7 @@ fn run_astar(
     gy: i32,
     start_dir_idx: u8,
     buildings: &[&PlacedBuilding],
-    strict_no_overlap: bool,
+    policy: OverlapPolicy,
     high_crossing_penalty: bool,
 ) -> Option<Vec<[f32; 2]>> {
     let total_states = grid.width.checked_mul(grid.height)?.checked_mul(5)?;
@@ -1078,7 +1066,9 @@ fn run_astar(
     let s_state = s_cell * 5 + (start_dir_idx as usize);
     dist[s_state] = 0;
 
-    let h_weight = if strict_no_overlap || high_crossing_penalty {
+    let h_weight = if grid.step > 1 {
+        16
+    } else if policy == OverlapPolicy::StrictNoTouch || high_crossing_penalty {
         11
     } else {
         10
@@ -1102,7 +1092,13 @@ fn run_astar(
 
     let mut goal_state: Option<usize> = None;
     let mut iterations = 0usize;
-    let max_iterations = if strict_no_overlap { 180_000 } else { 120_000 };
+    let max_iterations = if grid.step > 1 {
+        260_000
+    } else if policy == OverlapPolicy::StrictNoTouch {
+        180_000
+    } else {
+        120_000
+    };
 
     while let Some(cur) = open.pop() {
         iterations += 1;
@@ -1159,8 +1155,37 @@ fn run_astar(
             }
 
             let occ = grid.belt_occ[ncell];
-            if strict_no_overlap && !is_goal && occ != 0 {
-                continue;
+            let cur_occ = grid.belt_occ[cur_cell];
+            let moving_horz = ndir == 0 || ndir == 2;
+            match policy {
+                OverlapPolicy::StrictNoTouch => {
+                    if !is_goal && occ != 0 {
+                        continue;
+                    }
+                }
+                OverlapPolicy::NoCollinear => {
+                    let hits_collinear = if moving_horz {
+                        (occ & 1) != 0
+                    } else {
+                        (occ & 2) != 0
+                    };
+                    if !is_goal && hits_collinear {
+                        continue;
+                    }
+                    let cur_collinear = if moving_horz {
+                        (cur_occ & 1) != 0
+                    } else {
+                        (cur_occ & 2) != 0
+                    };
+                    if hits_collinear && cur_collinear {
+                        continue;
+                    }
+                    // Do not turn 90° directly on top of an existing conduit
+                    if cur_cell != s_cell && cur_occ != 0 && cur.dir < 4 && cur.dir != ndir {
+                        continue;
+                    }
+                }
+                OverlapPolicy::Relaxed => {}
             }
 
             let mut step_cost = 10_i32;
@@ -1174,7 +1199,6 @@ fn run_astar(
                 } else {
                     (95, 45)
                 };
-                let moving_horz = ndir == 0 || ndir == 2;
                 if moving_horz {
                     if (occ & 1) != 0 {
                         step_cost += col_pen;

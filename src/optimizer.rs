@@ -10,9 +10,9 @@ use crate::router::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const MAX_OPTIMIZER_MACHINES: usize = 2_500;
+const MAX_OPTIMIZER_MACHINES: usize = 4_000;
 const MAX_PARALLEL_TREE_MACHINES_COMPACT: usize = 120;
-const MAX_PARALLEL_TREE_MACHINES_NO_OVERLAP: usize = 1_200;
+const MAX_PARALLEL_TREE_MACHINES_NO_OVERLAP: usize = 3_600;
 
 #[derive(Debug, Clone)]
 pub struct OptimizerProgress {
@@ -39,7 +39,7 @@ fn paint_foundations_smart(bp: &mut Blueprint) {
     let fy1 = ((max_y - 0.01) / FOUNDATION_SIZE_M).floor() as i32;
     let span_x = (fx1 - fx0).max(0) as u64 + 1;
     let span_y = (fy1 - fy0).max(0) as u64 + 1;
-    if span_x.saturating_mul(span_y) <= 16_000 {
+    if span_x.saturating_mul(span_y) <= 120_000 {
         for fx in fx0..=fx1 {
             for fy in fy0..=fy1 {
                 bp.foundations.insert((fx, fy));
@@ -85,6 +85,37 @@ fn paint_foundations_smart(bp: &mut Blueprint) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutMode {
+    Horizontal,
+    Square,
+    Vertical,
+}
+
+impl LayoutMode {
+    pub const ALL: [LayoutMode; 3] = [
+        LayoutMode::Horizontal,
+        LayoutMode::Square,
+        LayoutMode::Vertical,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LayoutMode::Horizontal => "Horizontal (Wide)",
+            LayoutMode::Square => "Square (Compact Grid)",
+            LayoutMode::Vertical => "Vertical (Tall)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            LayoutMode::Horizontal => "Horizontal",
+            LayoutMode::Square => "Square",
+            LayoutMode::Vertical => "Vertical",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OptimizerConfig {
     pub name: String,
@@ -97,6 +128,7 @@ pub struct OptimizerConfig {
     pub use_overclock: bool,
     pub max_power_shards: Option<u32>,
     pub allow_belt_overlap: bool,
+    pub layout_mode: LayoutMode,
     pub use_cast_screw: bool,
     pub include_miners: bool,
     pub include_containers: bool,
@@ -123,6 +155,7 @@ impl Default for OptimizerConfig {
             use_overclock: false,
             max_power_shards: None,
             allow_belt_overlap: true,
+            layout_mode: LayoutMode::Square,
             use_cast_screw: false,
             include_miners: true,
             include_containers: true,
@@ -166,6 +199,7 @@ pub fn preset_configs(
     use_overclock: bool,
     max_power_shards: Option<u32>,
     allow_belt_overlap: bool,
+    layout_mode: LayoutMode,
 ) -> Vec<(&'static str, OptimizerConfig)> {
     vec![
         (
@@ -181,6 +215,7 @@ pub fn preset_configs(
                 use_overclock,
                 max_power_shards,
                 allow_belt_overlap,
+                layout_mode,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -203,6 +238,7 @@ pub fn preset_configs(
                 use_overclock,
                 max_power_shards,
                 allow_belt_overlap,
+                layout_mode,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -221,6 +257,7 @@ pub fn preset_configs(
                 use_overclock,
                 max_power_shards,
                 allow_belt_overlap,
+                layout_mode,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -239,6 +276,7 @@ pub fn preset_configs(
                 use_overclock,
                 max_power_shards,
                 allow_belt_overlap,
+                layout_mode,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -257,6 +295,7 @@ pub fn preset_configs(
                 use_overclock,
                 max_power_shards,
                 allow_belt_overlap,
+                layout_mode,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -275,6 +314,7 @@ pub fn preset_configs(
                 use_overclock,
                 max_power_shards,
                 allow_belt_overlap,
+                layout_mode,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -293,6 +333,7 @@ pub fn preset_configs(
                 use_overclock,
                 max_power_shards,
                 allow_belt_overlap,
+                layout_mode,
                 use_cast_screw: false,
                 include_miners: true,
                 include_containers: true,
@@ -1779,6 +1820,15 @@ pub fn solve_and_generate_with_progress(
         }
     }
 
+    // In Vertical mode, rotate wide layered layouts 90° so they flow tall & narrow (Left -> Right).
+    if cfg.layout_mode == LayoutMode::Vertical {
+        if let Some((min_x, min_y, max_x, max_y)) = bp.bounding_box_m() {
+            if (max_x - min_x) > (max_y - min_y) * 1.15 {
+                bp.rotate_ccw_90();
+            }
+        }
+    }
+
     on_progress(OptimizerProgress {
         fraction: 0.94,
         stage: "Painting foundations & summary...".to_string(),
@@ -2234,12 +2284,12 @@ fn build_planar_node(
 
     if rec.inputs.len() >= 2 && count >= 2 {
         // Use 0-crossing ParallelColumns to guarantee 0 bridges whenever no-overlap mode is active
-        // (up to a generous 1,200-machine budget), while still falling back to shared multi-input
+        // (up to a generous 3,600-machine budget), while still falling back to shared multi-input
         // manifold rows on truly gigantic late-game trees to prevent exponential OOM blowups.
         let est_single = estimate_planar_machines(item, rate / count as f32, cfg, depth);
         let est_parallel = est_single.saturating_mul(count);
         let (max_depth, max_count, max_budget) = if !cfg.allow_belt_overlap {
-            (4, 32, MAX_PARALLEL_TREE_MACHINES_NO_OVERLAP)
+            (10, 48, MAX_PARALLEL_TREE_MACHINES_NO_OVERLAP)
         } else {
             (2, 6, MAX_PARALLEL_TREE_MACHINES_COMPACT)
         };
@@ -2266,7 +2316,7 @@ fn build_planar_node(
                     cfg,
                     shards,
                     cancel,
-                    depth + 1,
+                    depth,
                     total_machines,
                 )?);
             }
@@ -2712,10 +2762,106 @@ fn node_needs_input_splitter(count: usize, children: &[PlanarNode]) -> bool {
         && !matches!(children[0], PlanarNode::External { .. })
 }
 
-fn measure_node(node: &PlanarNode) -> (f32, f32) {
+const PARALLEL_STACK_GAP: f32 = 12.0;
+const PARALLEL_COLLECTOR_PAD: f32 = 16.0;
+
+fn grid_cols_for_mode(sizes: &[(f32, f32)], mode: LayoutMode) -> usize {
+    let n = sizes.len();
+    if n <= 1 {
+        return 1;
+    }
+    match mode {
+        LayoutMode::Horizontal => n,
+        LayoutMode::Vertical => 1,
+        LayoutMode::Square => {
+            if n <= 2 {
+                return n;
+            }
+            let mut best_c = n;
+            let mut best_ratio = f32::INFINITY;
+            for c in 1..=n {
+                let mut max_rw = 0.0_f32;
+                let mut total_h = 0.0_f32;
+                for (r_idx, chunk) in sizes.chunks(c).enumerate() {
+                    let rw: f32 = chunk.iter().map(|s| s.0).sum::<f32>()
+                        + PLANAR_COL_GAP * (chunk.len().saturating_sub(1) as f32);
+                    let rh = chunk.iter().map(|s| s.1).fold(0.0_f32, f32::max) + 12.0;
+                    max_rw = max_rw.max(rw);
+                    if r_idx > 0 {
+                        total_h += PARALLEL_STACK_GAP;
+                    }
+                    total_h += rh;
+                }
+                let gw = max_rw.max(1.0);
+                let gh = total_h.max(1.0);
+                let ratio = (gw / gh).max(gh / gw);
+                if ratio < best_ratio {
+                    best_ratio = ratio;
+                    best_c = c;
+                }
+            }
+            best_c
+        }
+    }
+}
+
+fn stage_children_grid_cols(sizes: &[(f32, f32)], mode: LayoutMode, count: usize) -> usize {
+    let n = sizes.len();
+    if n <= 1 || count < 2 {
+        return n.max(1);
+    }
+    match mode {
+        LayoutMode::Horizontal | LayoutMode::Vertical => n,
+        LayoutMode::Square => {
+            let sum_w: f32 = sizes.iter().map(|s| s.0).sum::<f32>()
+                + PLANAR_COL_GAP * (n.saturating_sub(1) as f32);
+            let max_h = sizes.iter().map(|s| s.1).fold(0.0_f32, f32::max);
+            if sum_w <= max_h * 1.35 {
+                return n;
+            }
+            let mut best_c = n;
+            let mut best_ratio = f32::INFINITY;
+            for c in 1..=n {
+                let mut max_rw = 0.0_f32;
+                let mut total_h = 0.0_f32;
+                for (r_idx, chunk) in sizes.chunks(c).enumerate() {
+                    let rw: f32 = chunk.iter().map(|s| s.0).sum::<f32>()
+                        + PLANAR_COL_GAP * (chunk.len().saturating_sub(1) as f32);
+                    let rh = chunk.iter().map(|s| s.1).fold(0.0_f32, f32::max);
+                    max_rw = max_rw.max(rw);
+                    if r_idx > 0 {
+                        total_h += 16.0;
+                    }
+                    total_h += rh;
+                }
+                let gw = max_rw.max(1.0);
+                let gh = total_h.max(1.0);
+                let ratio = (gw / gh).max(gh / gw);
+                if ratio < best_ratio {
+                    best_ratio = ratio;
+                    best_c = c;
+                }
+            }
+            best_c
+        }
+    }
+}
+
+fn group_stage_child_rows(order: &[usize], c_cols: usize) -> Vec<Vec<usize>> {
+    if c_cols < order.len() && order.len() == 4 && c_cols == 2 {
+        vec![vec![order[1], order[2]], vec![order[0], order[3]]]
+    } else if c_cols < order.len() && order.len() == 3 {
+        vec![vec![order[1]], vec![order[0], order[2]]]
+    } else {
+        order.chunks(c_cols).map(|c| c.to_vec()).collect()
+    }
+}
+
+fn measure_node(node: &PlanarNode, mode: LayoutMode) -> (f32, f32) {
     match node {
         PlanarNode::External { .. } | PlanarNode::OpenInput { .. } => (6.0, 0.0),
         PlanarNode::Stage {
+            recipe,
             building,
             count,
             children,
@@ -2739,11 +2885,11 @@ fn measure_node(node: &PlanarNode) -> (f32, f32) {
             {
                 (row_w, own_h)
             } else if children.len() == 1 {
-                let (cw, ch) = measure_node(&children[0]);
+                let (cw, ch) = measure_node(&children[0], mode);
                 (row_w.max(cw), ch + PLANAR_ROW_GAP + own_h)
             } else if children.len() == 2 && *count == 1 {
-                let (lw, lh) = measure_node(&children[0]);
-                let (rw, rh) = measure_node(&children[1]);
+                let (lw, lh) = measure_node(&children[0], mode);
+                let (rw, rh) = measure_node(&children[1], mode);
                 let half_mw = snap2_up(mw * 0.5);
                 let left_half = (lw + 4.0).max(half_mw);
                 let right_half = (rw + 4.0).max(half_mw);
@@ -2752,42 +2898,88 @@ fn measure_node(node: &PlanarNode) -> (f32, f32) {
                     lh.max(rh) + PLANAR_ROW_GAP + own_h,
                 )
             } else {
-                let mut sum_w = 0.0_f32;
-                let mut max_h = 0.0_f32;
-                for (ci, child) in children.iter().enumerate() {
-                    let (cw, ch) = measure_node(child);
-                    if ci > 0 {
-                        sum_w += PLANAR_COL_GAP;
+                let rec = recipe_by_id(*recipe);
+                let port_xs = input_port_local_xs(*building, rec.inputs);
+                let mut order: Vec<usize> = (0..children.len()).collect();
+                order.sort_by(|&a, &b| port_xs[a].total_cmp(&port_xs[b]));
+                let base_sizes: Vec<(f32, f32)> = order
+                    .iter()
+                    .map(|&idx| measure_node(&children[idx], mode))
+                    .collect();
+                let c_cols = stage_children_grid_cols(&base_sizes, mode, *count);
+                let row_chunks = group_stage_child_rows(&order, c_cols);
+                let mut max_rw = 0.0_f32;
+                let mut total_child_h = 0.0_f32;
+                for (r_idx, chunk) in row_chunks.iter().enumerate() {
+                    let gap = if r_idx > 0 && c_cols < order.len() {
+                        20.0
+                    } else {
+                        PLANAR_COL_GAP
+                    };
+                    let chunk_sizes: Vec<(f32, f32)> = chunk
+                        .iter()
+                        .map(|&idx| measure_node(&children[idx], mode))
+                        .collect();
+                    let rw: f32 = chunk_sizes.iter().map(|s| s.0).sum::<f32>()
+                        + gap * (chunk_sizes.len().saturating_sub(1) as f32);
+                    let rh = chunk_sizes.iter().map(|s| s.1).fold(0.0_f32, f32::max);
+                    max_rw = max_rw.max(rw);
+                    if r_idx > 0 {
+                        total_child_h += 16.0;
                     }
-                    sum_w += cw;
-                    max_h = max_h.max(ch);
+                    total_child_h += rh;
                 }
                 let multi_gap_y = 14.0_f32;
                 let multi_split_h = if *count >= 2 {
-                    children.len() as f32 * 6.0 + 2.0
+                    children.len() as f32 * 8.0 + 2.0
                 } else {
                     0.0
                 };
                 let full_own_h = snap2_up(multi_split_h + mh + merge_h);
                 (
-                    snap2_up(sum_w.max(row_w).max(mw)),
-                    max_h + multi_gap_y + full_own_h,
+                    snap2_up(max_rw.max(row_w).max(mw)),
+                    total_child_h + multi_gap_y + full_own_h,
                 )
             }
         }
         PlanarNode::ParallelColumns { columns, .. } => {
-            let mut sum_w = 0.0_f32;
-            let mut max_h = 0.0_f32;
-            for (idx, col) in columns.iter().enumerate() {
-                let (cw, ch) = measure_node(col);
-                if idx > 0 {
-                    sum_w += PLANAR_COL_GAP;
+            let col_sizes: Vec<(f32, f32)> = columns.iter().map(|c| measure_node(c, mode)).collect();
+            let cols_per_row = grid_cols_for_mode(&col_sizes, mode);
+            if cols_per_row >= columns.len() {
+                let mut sum_w = 0.0_f32;
+                let mut max_h = 0.0_f32;
+                for (idx, &(cw, ch)) in col_sizes.iter().enumerate() {
+                    if idx > 0 {
+                        sum_w += PLANAR_COL_GAP;
+                    }
+                    sum_w += cw;
+                    max_h = max_h.max(ch);
                 }
-                sum_w += cw;
-                max_h = max_h.max(ch);
+                let merge_h = if columns.len() >= 2 { 8.0 } else { 0.0 };
+                (snap2_up(sum_w), max_h + PLANAR_ROW_GAP + merge_h)
+            } else {
+                let mut max_rw = 0.0_f32;
+                let mut total_h = 0.0_f32;
+                for (r_idx, chunk) in col_sizes.chunks(cols_per_row).enumerate() {
+                    let rw: f32 = chunk.iter().map(|s| s.0).sum::<f32>()
+                        + PLANAR_COL_GAP * (chunk.len().saturating_sub(1) as f32);
+                    let body_h = chunk.iter().map(|s| s.1).fold(0.0_f32, f32::max);
+                    let row_merge_h = if chunk.len() >= 2 {
+                        PLANAR_ROW_GAP + 8.0
+                    } else {
+                        6.0
+                    };
+                    max_rw = max_rw.max(rw);
+                    if r_idx > 0 {
+                        total_h += PARALLEL_STACK_GAP;
+                    }
+                    total_h += snap2_up(body_h + row_merge_h);
+                }
+                (
+                    snap2_up(max_rw + PARALLEL_COLLECTOR_PAD),
+                    snap2_up(total_h + 6.0),
+                )
             }
-            let merge_h = if columns.len() >= 2 { 8.0 } else { 0.0 };
-            (snap2_up(sum_w), max_h + PLANAR_ROW_GAP + merge_h)
         }
         PlanarNode::HoistedDiamond {
             feeder,
@@ -2796,9 +2988,9 @@ fn measure_node(node: &PlanarNode) -> (f32, f32) {
             bottom_building,
             ..
         } => {
-            let (fw, fh) = measure_node(feeder);
-            let (lw, lh) = measure_node(left);
-            let (rw, rh) = measure_node(right);
+            let (fw, fh) = measure_node(feeder, mode);
+            let (lw, lh) = measure_node(left, mode);
+            let (rw, rh) = measure_node(right, mode);
             let (bmw, bmh) = bottom_building.size_m();
             let half_fw = snap2_up(fw * 0.5);
             let half_bmw = snap2_up(bmw * 0.5);
@@ -2823,17 +3015,17 @@ fn measure_node(node: &PlanarNode) -> (f32, f32) {
     }
 }
 
-fn measure_top_group(group: &TopPlanarGroup) -> (f32, f32) {
+fn measure_top_group(group: &TopPlanarGroup, mode: LayoutMode) -> (f32, f32) {
     match group {
-        TopPlanarGroup::Single { node, .. } => measure_node(node),
+        TopPlanarGroup::Single { node, .. } => measure_node(node, mode),
         TopPlanarGroup::SharedFeeder {
             feeder, branches, ..
         } => {
-            let (fw, fh) = measure_node(feeder);
+            let (fw, fh) = measure_node(feeder, mode);
             let mut sum_bw = 0.0_f32;
             let mut max_bh = 0.0_f32;
             for (idx, (_, _, b)) in branches.iter().enumerate() {
-                let (bw, bh) = measure_node(b);
+                let (bw, bh) = measure_node(b, mode);
                 if idx > 0 {
                     sum_bw += PLANAR_COL_GAP;
                 }
@@ -2850,6 +3042,65 @@ fn measure_top_group(group: &TopPlanarGroup) -> (f32, f32) {
 struct PlacedSubtree {
     open_input: Option<(ItemId, f32, PortRef)>,
     output: PortRef,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_direct_conduit(
+    bp: &mut Blueprint,
+    from_id: u64,
+    to_id: u64,
+    raw_pts: Vec<[f32; 2]>,
+    item: ItemId,
+    rate: f32,
+    cfg: &OptimizerConfig,
+    warnings: &mut Vec<String>,
+) {
+    let pts = crate::router::simplify_orthogonal_path(raw_pts);
+    let Some(&start_pos) = pts.first() else {
+        return;
+    };
+    let Some(&end_pos) = pts.last() else {
+        return;
+    };
+    let medium = if item.is_fluid() {
+        PortMedium::Pipe
+    } else {
+        PortMedium::Belt
+    };
+    let from_port_idx = bp
+        .find_port_index_with_medium(from_id, start_pos, Some(PortKind::Output), Some(medium))
+        .or_else(|| bp.find_port_index_with_medium(from_id, start_pos, None, Some(medium)));
+    let to_port_idx = bp
+        .find_port_index_with_medium(to_id, end_pos, Some(PortKind::Input), Some(medium))
+        .or_else(|| bp.find_port_index_with_medium(to_id, end_pos, None, Some(medium)));
+    let cid = bp.alloc_id();
+    if item.is_fluid() {
+        let p_tier = choose_pipe_tier(rate, cfg.max_pipe, warnings, item);
+        bp.pipes.push(PipeSegment {
+            id: cid,
+            tier: p_tier,
+            points: pts,
+            from_building: Some(from_id),
+            from_port_idx,
+            to_building: Some(to_id),
+            to_port_idx,
+            rate_per_min: Some(rate),
+            fluid: Some(item),
+        });
+    } else {
+        let b_tier = choose_belt_tier(rate, cfg.max_belt, warnings, item);
+        bp.belts.push(BeltSegment {
+            id: cid,
+            tier: b_tier,
+            points: pts,
+            from_building: Some(from_id),
+            from_port_idx,
+            to_building: Some(to_id),
+            to_port_idx,
+            rate_per_min: Some(rate),
+            item: Some(item),
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2915,7 +3166,7 @@ fn place_planar_node(
                     )) {
                 top_y + split_h
             } else if children.len() == 1 {
-                let (cw, ch) = measure_node(&children[0]);
+                let (cw, ch) = measure_node(&children[0], cfg.layout_mode);
                 let cx0 = x0 + center_offset_2(alloc_w, cw);
                 let child_res = place_planar_node(
                     &children[0],
@@ -2939,35 +3190,58 @@ fn place_planar_node(
                 let scale = rate / rec.output.1;
 
                 if *count >= 2 {
-                    // Place upstream children side-by-side above a shared multi-rail manifold row
-                    let sizes: Vec<(f32, f32)> = order
+                    // Place upstream children in 1 row (Horizontal/Vertical) or a compact 2D grid (Square)
+                    let base_sizes: Vec<(f32, f32)> = order
                         .iter()
-                        .map(|&idx| measure_node(&children[idx]))
+                        .map(|&idx| measure_node(&children[idx], cfg.layout_mode))
                         .collect();
-                    let sum_w: f32 = sizes.iter().map(|s| s.0).sum::<f32>()
-                        + PLANAR_COL_GAP * (order.len().saturating_sub(1) as f32);
-                    let row_h = sizes.iter().map(|s| s.1).fold(0.0_f32, f32::max);
-                    let mut cur_cx = x0 + center_offset_2(alloc_w, snap2_up(sum_w));
+                    let c_cols = stage_children_grid_cols(&base_sizes, cfg.layout_mode, *count);
+                    // In a 2-row Square grid, put middle inputs on Row 0 and outer inputs on Row 1
+                    // with a 20m center corridor so top-row outputs drop cleanly down the middle.
+                    let row_chunks = group_stage_child_rows(&order, c_cols);
                     let mut placed_inputs = Vec::with_capacity(order.len());
-                    for (pos, &in_idx) in order.iter().enumerate() {
-                        let (cw, ch) = sizes[pos];
-                        let res = place_planar_node(
-                            &children[in_idx],
-                            cur_cx,
-                            top_y + (row_h - ch),
-                            cw,
-                            bp,
-                            pending_belts,
-                            warnings,
-                            cfg,
-                        );
-                        placed_inputs.push((in_idx, res));
-                        cur_cx += cw + PLANAR_COL_GAP;
+                    let mut cur_child_y = top_y;
+                    for (r_idx, chunk) in row_chunks.iter().enumerate() {
+                        if r_idx > 0 {
+                            cur_child_y += 16.0;
+                        }
+                        let gap = if r_idx > 0 && c_cols < order.len() {
+                            20.0
+                        } else {
+                            PLANAR_COL_GAP
+                        };
+                        let chunk_sizes: Vec<(f32, f32)> = chunk
+                            .iter()
+                            .map(|&idx| measure_node(&children[idx], cfg.layout_mode))
+                            .collect();
+                        let row_w_ch: f32 = chunk_sizes.iter().map(|s| s.0).sum::<f32>()
+                            + gap * (chunk.len().saturating_sub(1) as f32);
+                        let row_h_ch = chunk_sizes.iter().map(|s| s.1).fold(0.0_f32, f32::max);
+                        let mut cur_cx = x0 + center_offset_2(alloc_w, snap2_up(row_w_ch));
+                        for (pos, &in_idx) in chunk.iter().enumerate() {
+                            let (cw, ch) = chunk_sizes[pos];
+                            let res = place_planar_node(
+                                &children[in_idx],
+                                cur_cx,
+                                cur_child_y + (row_h_ch - ch),
+                                cw,
+                                bp,
+                                pending_belts,
+                                warnings,
+                                cfg,
+                            );
+                            placed_inputs.push((in_idx, res));
+                            cur_cx += cw + gap;
+                        }
+                        cur_child_y += row_h_ch;
                     }
+                    // Keep rail assignment ordered consistently left-to-right by port X
+                    placed_inputs.sort_by(|a, b| port_xs[a.0].total_cmp(&port_xs[b.0]));
 
-                    let multi_split_h = children.len() as f32 * 6.0 + 2.0;
-                    let stage_m_top = top_y + row_h + 14.0 + multi_split_h;
+                    let multi_split_h = children.len() as f32 * 8.0 + 2.0;
+                    let stage_m_top = cur_child_y + 14.0 + multi_split_h;
                     let row_x0 = x0 + center_offset_2(alloc_w, row_w);
+                    let row_cx = row_x0 + row_w * 0.5;
                     let my = stage_m_top + mh * 0.5;
                     let m_bot = stage_m_top + mh;
 
@@ -2990,7 +3264,11 @@ fn place_planar_node(
                         machine_xs.push(mx);
                     }
 
-                    // One dedicated horizontal splitter/junction manifold rail per input
+                    // One dedicated horizontal splitter/junction manifold rail per input.
+                    // Match rail entry side (West vs East) to the upstream child's X position
+                    // so right-side children never loop across left-side drops, and emit clean
+                    // direct orthogonal intra-rail conduits (0 stacked overlaps, 0 detours).
+                    let placed_len = placed_inputs.len();
                     for (rank, (in_idx, c_res)) in placed_inputs.into_iter().enumerate() {
                         if matches!(children[in_idx], PlanarNode::External { .. }) {
                             continue;
@@ -3000,16 +3278,27 @@ fn place_planar_node(
                         let per_m = total_in_rate / *count as f32;
                         let in_lx = port_xs[in_idx];
                         let spl_kind = splitter_kind_for(in_item);
+                        let rail_y = stage_m_top - 4.0 - (rank as f32) * 8.0;
+                        let child_x = c_res.output.anchor.pos[0];
+                        let enter_from_east = child_x > row_cx + 0.5
+                            || (placed_len == 2 && rank == 1 && child_x >= row_cx - 0.5);
+
                         let spl_rot = if in_item.is_fluid() {
                             Rotation::Deg0
+                        } else if enter_from_east {
+                            Rotation::Deg90
                         } else {
                             Rotation::Deg270
                         };
-                        let rail_y = stage_m_top - 4.0 - (rank as f32) * 6.0;
 
                         let mut prev_split: Option<(u64, f32)> = None;
                         let mut rail_entry: Option<PortRef> = None;
-                        for m_idx in 0..(*count - 1) {
+                        for step_i in 0..(*count - 1) {
+                            let m_idx = if enter_from_east {
+                                *count - 1 - step_i
+                            } else {
+                                step_i
+                            };
                             let sx = machine_xs[m_idx] + in_lx;
                             let split_id = bp.alloc_id();
                             bp.buildings.push(PlacedBuilding {
@@ -3022,88 +3311,65 @@ fn place_planar_node(
                                 clock_pct: 100.0,
                                 node_purity: None,
                             });
-                            if m_idx == 0 {
+                            if step_i == 0 {
                                 rail_entry = Some(PortRef {
                                     building_id: split_id,
-                                    anchor: PortAnchor::directed([sx - 2.0, rail_y], [-1.0, 0.0]),
+                                    anchor: if enter_from_east {
+                                        PortAnchor::directed([sx + 2.0, rail_y], [1.0, 0.0])
+                                    } else {
+                                        PortAnchor::directed([sx - 2.0, rail_y], [-1.0, 0.0])
+                                    },
                                 });
                             }
-                            let t_per = if in_item.is_fluid() {
-                                BeltTier::Mk1
-                            } else {
-                                choose_belt_tier(per_m, cfg.max_belt, warnings, in_item)
-                            };
-                            pending_belts.push(PendingBelt {
-                                tier: t_per,
-                                start: PortRef {
-                                    building_id: split_id,
-                                    anchor: PortAnchor::directed([sx, rail_y + 2.0], [0.0, 1.0]),
-                                },
-                                end: PortRef {
-                                    building_id: machine_ids[m_idx],
-                                    anchor: PortAnchor::directed([sx, stage_m_top], [0.0, -1.0]),
-                                },
-                                rate_per_min: per_m,
-                                item: in_item,
-                                is_intra_group: true,
-                            });
+                            // Direct straight vertical drop from splitter South port into machine input
+                            push_direct_conduit(
+                                bp,
+                                split_id,
+                                machine_ids[m_idx],
+                                vec![[sx, rail_y + 2.0], [sx, stage_m_top]],
+                                in_item,
+                                per_m,
+                                cfg,
+                                warnings,
+                            );
                             if let Some((ps_id, ps_x)) = prev_split {
-                                let rem = total_in_rate - per_m * m_idx as f32;
-                                let t_rem = if in_item.is_fluid() {
-                                    BeltTier::Mk1
+                                let rem = total_in_rate - per_m * step_i as f32;
+                                let chain_pts = if enter_from_east {
+                                    vec![[ps_x - 2.0, rail_y], [sx + 2.0, rail_y]]
                                 } else {
-                                    choose_belt_tier(rem, cfg.max_belt, warnings, in_item)
+                                    vec![[ps_x + 2.0, rail_y], [sx - 2.0, rail_y]]
                                 };
-                                pending_belts.push(PendingBelt {
-                                    tier: t_rem,
-                                    start: PortRef {
-                                        building_id: ps_id,
-                                        anchor: PortAnchor::directed(
-                                            [ps_x + 2.0, rail_y],
-                                            [1.0, 0.0],
-                                        ),
-                                    },
-                                    end: PortRef {
-                                        building_id: split_id,
-                                        anchor: PortAnchor::directed(
-                                            [sx - 2.0, rail_y],
-                                            [-1.0, 0.0],
-                                        ),
-                                    },
-                                    rate_per_min: rem,
-                                    item: in_item,
-                                    is_intra_group: true,
-                                });
+                                push_direct_conduit(
+                                    bp,
+                                    ps_id,
+                                    split_id,
+                                    chain_pts,
+                                    in_item,
+                                    rem,
+                                    cfg,
+                                    warnings,
+                                );
                             }
                             prev_split = Some((split_id, sx));
                         }
                         if let Some((last_sid, last_sx)) = prev_split {
-                            let last_mx = machine_xs[*count - 1] + in_lx;
-                            let t_per = if in_item.is_fluid() {
-                                BeltTier::Mk1
+                            let final_idx = if enter_from_east { 0 } else { *count - 1 };
+                            let final_mx = machine_xs[final_idx] + in_lx;
+                            let start_pt = if enter_from_east {
+                                [last_sx - 2.0, rail_y]
                             } else {
-                                choose_belt_tier(per_m, cfg.max_belt, warnings, in_item)
+                                [last_sx + 2.0, rail_y]
                             };
-                            pending_belts.push(PendingBelt {
-                                tier: t_per,
-                                start: PortRef {
-                                    building_id: last_sid,
-                                    anchor: PortAnchor::directed(
-                                        [last_sx + 2.0, rail_y],
-                                        [1.0, 0.0],
-                                    ),
-                                },
-                                end: PortRef {
-                                    building_id: machine_ids[*count - 1],
-                                    anchor: PortAnchor::directed(
-                                        [last_mx, stage_m_top],
-                                        [0.0, -1.0],
-                                    ),
-                                },
-                                rate_per_min: per_m,
-                                item: in_item,
-                                is_intra_group: true,
-                            });
+                            push_direct_conduit(
+                                bp,
+                                last_sid,
+                                machine_ids[final_idx],
+                                vec![start_pt, [final_mx, rail_y], [final_mx, stage_m_top]],
+                                in_item,
+                                per_m,
+                                cfg,
+                                warnings,
+                            );
                         }
                         if let Some(entry) = rail_entry {
                             let t_tot = if in_item.is_fluid() {
@@ -3157,8 +3423,8 @@ fn place_planar_node(
                     if children.len() == 2 {
                         let i0 = order[0];
                         let i1 = order[1];
-                        let (lw, lh) = measure_node(&children[i0]);
-                        let (rw, rh) = measure_node(&children[i1]);
+                        let (lw, lh) = measure_node(&children[i0], cfg.layout_mode);
+                        let (rw, rh) = measure_node(&children[i1], cfg.layout_mode);
                         let half_mw = snap2_up(mw * 0.5);
                         let left_half = (lw + 4.0).max(half_mw);
                         let right_half = (rw + 4.0).max(half_mw);
@@ -3196,7 +3462,7 @@ fn place_planar_node(
                         )
                     } else {
                         let sizes: Vec<(f32, f32)> =
-                            order.iter().map(|&idx| measure_node(&children[idx])).collect();
+                            order.iter().map(|&idx| measure_node(&children[idx], cfg.layout_mode)).collect();
                         let sum_w: f32 = sizes.iter().map(|s| s.0).sum::<f32>()
                             + PLANAR_COL_GAP * (order.len().saturating_sub(1) as f32);
                         let row_h = sizes.iter().map(|s| s.1).fold(0.0_f32, f32::max);
@@ -3618,59 +3884,205 @@ fn place_planar_node(
             rate,
             columns,
         } => {
-            let mut col_sizes: Vec<(f32, f32)> = Vec::with_capacity(columns.len());
-            let mut total_w = 0.0_f32;
-            let mut max_h = 0.0_f32;
-            for (idx, c) in columns.iter().enumerate() {
-                let sz = measure_node(c);
-                if idx > 0 {
-                    total_w += PLANAR_COL_GAP;
-                }
-                total_w += sz.0;
-                max_h = max_h.max(sz.1);
-                col_sizes.push(sz);
-            }
+            let col_sizes: Vec<(f32, f32)> = columns
+                .iter()
+                .map(|c| measure_node(c, cfg.layout_mode))
+                .collect();
+            let cols_per_row = grid_cols_for_mode(&col_sizes, cfg.layout_mode);
 
-            let mut cur_x = x0 + center_offset_2(alloc_w, snap2_up(total_w));
-            let mut col_outs: Vec<(f32, PortRef)> = Vec::with_capacity(columns.len());
-            for (idx, col) in columns.iter().enumerate() {
-                let (cw, ch) = col_sizes[idx];
-                let col_top = top_y + (max_h - ch);
-                let res = place_planar_node(
-                    col,
-                    cur_x,
-                    col_top,
-                    cw,
+            if cols_per_row >= columns.len() {
+                let mut total_w = 0.0_f32;
+                let mut max_h = 0.0_f32;
+                for (idx, &(cw, ch)) in col_sizes.iter().enumerate() {
+                    if idx > 0 {
+                        total_w += PLANAR_COL_GAP;
+                    }
+                    total_w += cw;
+                    max_h = max_h.max(ch);
+                }
+
+                let mut cur_x = x0 + center_offset_2(alloc_w, snap2_up(total_w));
+                let mut col_outs: Vec<(f32, PortRef)> = Vec::with_capacity(columns.len());
+                for (idx, col) in columns.iter().enumerate() {
+                    let (cw, ch) = col_sizes[idx];
+                    let col_top = top_y + (max_h - ch);
+                    let res = place_planar_node(
+                        col,
+                        cur_x,
+                        col_top,
+                        cw,
+                        bp,
+                        pending_belts,
+                        warnings,
+                        cfg,
+                    );
+                    let col_rate = match col {
+                        PlanarNode::Stage { rate, .. }
+                        | PlanarNode::HoistedDiamond {
+                            bottom_rate: rate, ..
+                        }
+                        | PlanarNode::ParallelColumns { rate, .. } => *rate,
+                        _ => *rate / columns.len() as f32,
+                    };
+                    col_outs.push((col_rate, res.output));
+                    cur_x += cw + PLANAR_COL_GAP;
+                }
+
+                let merger_y = top_y + max_h + PLANAR_ROW_GAP + 2.0;
+                let output_port = merge_south_ports(
+                    &col_outs,
+                    merger_y,
+                    *item,
                     bp,
                     pending_belts,
                     warnings,
                     cfg,
                 );
-                let col_rate = match col {
-                    PlanarNode::Stage { rate, .. }
-                    | PlanarNode::HoistedDiamond {
-                        bottom_rate: rate, ..
-                    }
-                    | PlanarNode::ParallelColumns { rate, .. } => *rate,
-                    _ => *rate / columns.len() as f32,
+                return PlacedSubtree {
+                    open_input: None,
+                    output: output_port,
                 };
-                col_outs.push((col_rate, res.output));
-                cur_x += cw + PLANAR_COL_GAP;
             }
 
-            let merger_y = top_y + max_h + PLANAR_ROW_GAP + 2.0;
-            let output_port = merge_south_ports(
-                &col_outs,
-                merger_y,
-                *item,
-                bp,
-                pending_belts,
-                warnings,
-                cfg,
-            );
+            // Multi-row 2D grid (Square or Vertical mode) with a dedicated right-hand
+            // vertical collector spine so every row merges cleanly with 0 crossings.
+            let mut max_rw = 0.0_f32;
+            for chunk in col_sizes.chunks(cols_per_row) {
+                let rw: f32 = chunk.iter().map(|s| s.0).sum::<f32>()
+                    + PLANAR_COL_GAP * (chunk.len().saturating_sub(1) as f32);
+                max_rw = max_rw.max(rw);
+            }
+            let max_rw = snap2_up(max_rw);
+            let grid_total_w = snap2_up(max_rw + PARALLEL_COLLECTOR_PAD);
+            let grid_x0 = x0 + center_offset_2(alloc_w, grid_total_w);
+            let collector_x = snap2(grid_x0 + max_rw + 10.0);
+
+            let mut cur_y = top_y;
+            let mut prev_spine: Option<(f32, PortRef)> = None;
+            let row_count = (columns.len() + cols_per_row - 1) / cols_per_row;
+
+            for r in 0..row_count {
+                let start_i = r * cols_per_row;
+                let end_i = (start_i + cols_per_row).min(columns.len());
+                let body_h = col_sizes[start_i..end_i]
+                    .iter()
+                    .map(|s| s.1)
+                    .fold(0.0_f32, f32::max);
+                let row_len = end_i - start_i;
+                let row_merge_h = if row_len >= 2 {
+                    PLANAR_ROW_GAP + 8.0
+                } else {
+                    6.0
+                };
+
+                let mut cur_x = grid_x0;
+                let mut row_outs: Vec<(f32, PortRef)> = Vec::with_capacity(row_len);
+                let mut row_rate_sum = 0.0_f32;
+                for idx in start_i..end_i {
+                    let (cw, ch) = col_sizes[idx];
+                    let col = &columns[idx];
+                    let col_top = cur_y + (body_h - ch);
+                    let res = place_planar_node(
+                        col,
+                        cur_x,
+                        col_top,
+                        cw,
+                        bp,
+                        pending_belts,
+                        warnings,
+                        cfg,
+                    );
+                    let col_rate = match col {
+                        PlanarNode::Stage { rate, .. }
+                        | PlanarNode::HoistedDiamond {
+                            bottom_rate: rate, ..
+                        }
+                        | PlanarNode::ParallelColumns { rate, .. } => *rate,
+                        _ => *rate / columns.len() as f32,
+                    };
+                    row_rate_sum += col_rate;
+                    row_outs.push((col_rate, res.output));
+                    cur_x += cw + PLANAR_COL_GAP;
+                }
+
+                let row_out = if row_len >= 2 {
+                    let merger_y = cur_y + body_h + PLANAR_ROW_GAP + 2.0;
+                    merge_south_ports(
+                        &row_outs,
+                        merger_y,
+                        *item,
+                        bp,
+                        pending_belts,
+                        warnings,
+                        cfg,
+                    )
+                } else {
+                    row_outs[0].1
+                };
+
+                let spine_y = snap2_up(row_out.anchor.pos[1] + 4.0);
+                if let Some((prev_rate, prev_port)) = prev_spine {
+                    let m_id = bp.alloc_id();
+                    bp.buildings.push(PlacedBuilding {
+                        id: m_id,
+                        kind: merger_kind_for(*item),
+                        x: collector_x,
+                        y: spine_y,
+                        rotation: Rotation::Deg0,
+                        recipe: None,
+                        clock_pct: 100.0,
+                        node_purity: None,
+                    });
+                    let t_prev = if item.is_fluid() {
+                        BeltTier::Mk1
+                    } else {
+                        choose_belt_tier(prev_rate, cfg.max_belt, warnings, *item)
+                    };
+                    pending_belts.push(PendingBelt {
+                        tier: t_prev,
+                        start: prev_port,
+                        end: PortRef {
+                            building_id: m_id,
+                            anchor: PortAnchor::directed([collector_x, spine_y - 2.0], [0.0, -1.0]),
+                        },
+                        rate_per_min: prev_rate,
+                        item: *item,
+                        is_intra_group: false,
+                    });
+                    let t_row = if item.is_fluid() {
+                        BeltTier::Mk1
+                    } else {
+                        choose_belt_tier(row_rate_sum, cfg.max_belt, warnings, *item)
+                    };
+                    pending_belts.push(PendingBelt {
+                        tier: t_row,
+                        start: row_out,
+                        end: PortRef {
+                            building_id: m_id,
+                            anchor: PortAnchor::directed([collector_x - 2.0, spine_y], [-1.0, 0.0]),
+                        },
+                        rate_per_min: row_rate_sum,
+                        item: *item,
+                        is_intra_group: false,
+                    });
+                    prev_spine = Some((
+                        prev_rate + row_rate_sum,
+                        PortRef {
+                            building_id: m_id,
+                            anchor: PortAnchor::directed([collector_x, spine_y + 2.0], [0.0, 1.0]),
+                        },
+                    ));
+                } else {
+                    prev_spine = Some((row_rate_sum, row_out));
+                }
+
+                cur_y += snap2_up(body_h + row_merge_h) + PARALLEL_STACK_GAP;
+            }
+
+            let final_out = prev_spine.expect("at least one row").1;
             PlacedSubtree {
                 open_input: None,
-                output: output_port,
+                output: final_out,
             }
         }
 
@@ -3686,9 +4098,9 @@ fn place_planar_node(
             bottom_clock,
             bottom_rate,
         } => {
-            let (fw, fh) = measure_node(feeder);
-            let (lw, lh) = measure_node(left);
-            let (rw, rh) = measure_node(right);
+            let (fw, fh) = measure_node(feeder, cfg.layout_mode);
+            let (lw, lh) = measure_node(left, cfg.layout_mode);
+            let (rw, rh) = measure_node(right, cfg.layout_mode);
             let (bmw, bmh) = bottom_building.size_m();
             let half_fw = snap2_up(fw * 0.5);
             let half_bmw = snap2_up(bmw * 0.5);
@@ -4223,8 +4635,11 @@ fn solve_planar_modular(
         stage: "Placing buildings on foundation grid...".to_string(),
         detail: format!("~{} machines", total_machines),
     });
-    let group_sizes: Vec<(f32, f32)> = groups.iter().map(measure_top_group).collect();
-    let max_group_h = group_sizes.iter().map(|s| s.1).fold(0.0_f32, f32::max);
+    let group_sizes: Vec<(f32, f32)> = groups
+        .iter()
+        .map(|g| measure_top_group(g, cfg.layout_mode))
+        .collect();
+    let group_cols = grid_cols_for_mode(&group_sizes, cfg.layout_mode);
 
     let mut bp = Blueprint::empty(if cfg.name.trim().is_empty() {
         "Optimal Factory".to_string()
@@ -4233,183 +4648,202 @@ fn solve_planar_modular(
     });
     let mut warnings: Vec<String> = Vec::new();
     let mut pending_belts: Vec<PendingBelt> = Vec::new();
-    let mut final_outputs: Vec<(ItemId, f32, PortRef)> = Vec::new();
 
-    let mut cur_x = 8.0_f32;
-    let base_top_y = 8.0_f32;
+    let mut cur_row_y = 8.0_f32;
+    let total_rows = (groups.len() + group_cols - 1) / group_cols;
 
-    for (idx, group) in groups.iter().enumerate() {
-        let (gw, gh) = group_sizes[idx];
-        let g_top = snap2_up(base_top_y + (max_group_h - gh));
-        match group {
-            TopPlanarGroup::Single { item, rate, node } => {
-                let res = place_planar_node(
-                    node,
-                    cur_x,
-                    g_top,
-                    gw,
-                    &mut bp,
-                    &mut pending_belts,
-                    &mut warnings,
-                    cfg,
-                );
-                final_outputs.push((*item, *rate, res.output));
-            }
-            TopPlanarGroup::SharedFeeder {
-                feeder,
-                feeder_item,
-                feeder_rate,
-                branches,
-            } => {
-                let (fw, fh) = measure_node(feeder);
-                let mut b_sizes: Vec<(f32, f32)> = Vec::with_capacity(branches.len());
-                let mut sum_bw = 0.0_f32;
-                let mut max_bh = 0.0_f32;
-                for (bi, (_, _, bnode)) in branches.iter().enumerate() {
-                    let sz = measure_node(bnode);
-                    if bi > 0 {
-                        sum_bw += PLANAR_COL_GAP;
-                    }
-                    sum_bw += sz.0;
-                    max_bh = max_bh.max(sz.1);
-                    b_sizes.push(sz);
-                }
+    for r in 0..total_rows {
+        let start_g = r * group_cols;
+        let end_g = (start_g + group_cols).min(groups.len());
+        let row_max_h = group_sizes[start_g..end_g]
+            .iter()
+            .map(|s| s.1)
+            .fold(0.0_f32, f32::max);
+        let mut cur_x = 8.0_f32;
+        let mut row_outputs: Vec<(ItemId, f32, PortRef)> = Vec::new();
 
-                let inner_x0 = cur_x + center_offset_2(gw, snap2_up(sum_bw));
-                let split_x = snap2(cur_x + gw * 0.5);
-                let fx0 = snap2(split_x - fw * 0.5).max(cur_x);
-                let f_res = place_planar_node(
-                    feeder,
-                    fx0,
-                    g_top,
-                    fw,
-                    &mut bp,
-                    &mut pending_belts,
-                    &mut warnings,
-                    cfg,
-                );
-
-                let splitter_y = g_top + fh + PLANAR_ROW_GAP + 2.0;
-                let split_id = bp.alloc_id();
-                bp.buildings.push(PlacedBuilding {
-                    id: split_id,
-                    kind: splitter_kind_for(*feeder_item),
-                    x: split_x,
-                    y: splitter_y,
-                    rotation: Rotation::Deg0,
-                    recipe: None,
-                    clock_pct: 100.0,
-                    node_purity: None,
-                });
-
-                pending_belts.push(PendingBelt {
-                    tier: choose_belt_tier(*feeder_rate, cfg.max_belt, &mut warnings, *feeder_item),
-                    start: f_res.output,
-                    end: PortRef {
-                        building_id: split_id,
-                        anchor: PortAnchor::directed([split_x, splitter_y - 2.0], [0.0, -1.0]),
-                    },
-                    rate_per_min: *feeder_rate,
-                    item: *feeder_item,
-                    is_intra_group: false,
-                });
-
-                let branches_top = splitter_y + 2.0 + PLANAR_ROW_GAP;
-                let mut bx = inner_x0;
-                let split_slots: Vec<([f32; 2], [f32; 2])> = if branches.len() == 2 {
-                    vec![
-                        ([split_x - 2.0, splitter_y], [-1.0, 0.0]),
-                        ([split_x + 2.0, splitter_y], [1.0, 0.0]),
-                    ]
-                } else {
-                    vec![
-                        ([split_x - 2.0, splitter_y], [-1.0, 0.0]),
-                        ([split_x, splitter_y + 2.0], [0.0, 1.0]),
-                        ([split_x + 2.0, splitter_y], [1.0, 0.0]),
-                    ]
-                };
-
-                for (bi, (b_item, b_rate, b_node)) in branches.iter().enumerate() {
-                    let (bw, bh) = b_sizes[bi];
-                    let b_top = branches_top + (max_bh - bh);
-                    let b_res = place_planar_node(
-                        b_node,
-                        bx,
-                        b_top,
-                        bw,
+        for idx in start_g..end_g {
+            let group = &groups[idx];
+            let (gw, gh) = group_sizes[idx];
+            let g_top = snap2_up(cur_row_y + (row_max_h - gh));
+            match group {
+                TopPlanarGroup::Single { item, rate, node } => {
+                    let res = place_planar_node(
+                        node,
+                        cur_x,
+                        g_top,
+                        gw,
                         &mut bp,
                         &mut pending_belts,
                         &mut warnings,
                         cfg,
                     );
-                    if let Some((in_it, in_r, target_port)) = b_res.open_input {
-                        let (s_pos, s_dir) = split_slots[bi];
-                        pending_belts.push(PendingBelt {
-                            tier: choose_belt_tier(in_r, cfg.max_belt, &mut warnings, in_it),
-                            start: PortRef {
-                                building_id: split_id,
-                                anchor: PortAnchor::directed(s_pos, s_dir),
-                            },
-                            end: target_port,
-                            rate_per_min: in_r,
-                            item: in_it,
-                            is_intra_group: false,
-                        });
+                    row_outputs.push((*item, *rate, res.output));
+                }
+                TopPlanarGroup::SharedFeeder {
+                    feeder,
+                    feeder_item,
+                    feeder_rate,
+                    branches,
+                } => {
+                    let (fw, fh) = measure_node(feeder, cfg.layout_mode);
+                    let mut b_sizes: Vec<(f32, f32)> = Vec::with_capacity(branches.len());
+                    let mut sum_bw = 0.0_f32;
+                    let mut max_bh = 0.0_f32;
+                    for (bi, (_, _, bnode)) in branches.iter().enumerate() {
+                        let sz = measure_node(bnode, cfg.layout_mode);
+                        if bi > 0 {
+                            sum_bw += PLANAR_COL_GAP;
+                        }
+                        sum_bw += sz.0;
+                        max_bh = max_bh.max(sz.1);
+                        b_sizes.push(sz);
                     }
-                    final_outputs.push((*b_item, *b_rate, b_res.output));
-                    bx += bw + PLANAR_COL_GAP;
+
+                    let inner_x0 = cur_x + center_offset_2(gw, snap2_up(sum_bw));
+                    let split_x = snap2(cur_x + gw * 0.5);
+                    let fx0 = snap2(split_x - fw * 0.5).max(cur_x);
+                    let f_res = place_planar_node(
+                        feeder,
+                        fx0,
+                        g_top,
+                        fw,
+                        &mut bp,
+                        &mut pending_belts,
+                        &mut warnings,
+                        cfg,
+                    );
+
+                    let splitter_y = g_top + fh + PLANAR_ROW_GAP + 2.0;
+                    let split_id = bp.alloc_id();
+                    bp.buildings.push(PlacedBuilding {
+                        id: split_id,
+                        kind: splitter_kind_for(*feeder_item),
+                        x: split_x,
+                        y: splitter_y,
+                        rotation: Rotation::Deg0,
+                        recipe: None,
+                        clock_pct: 100.0,
+                        node_purity: None,
+                    });
+
+                    pending_belts.push(PendingBelt {
+                        tier: choose_belt_tier(
+                            *feeder_rate,
+                            cfg.max_belt,
+                            &mut warnings,
+                            *feeder_item,
+                        ),
+                        start: f_res.output,
+                        end: PortRef {
+                            building_id: split_id,
+                            anchor: PortAnchor::directed([split_x, splitter_y - 2.0], [0.0, -1.0]),
+                        },
+                        rate_per_min: *feeder_rate,
+                        item: *feeder_item,
+                        is_intra_group: false,
+                    });
+
+                    let branches_top = splitter_y + 2.0 + PLANAR_ROW_GAP;
+                    let mut bx = inner_x0;
+                    let split_slots: Vec<([f32; 2], [f32; 2])> = if branches.len() == 2 {
+                        vec![
+                            ([split_x - 2.0, splitter_y], [-1.0, 0.0]),
+                            ([split_x + 2.0, splitter_y], [1.0, 0.0]),
+                        ]
+                    } else {
+                        vec![
+                            ([split_x - 2.0, splitter_y], [-1.0, 0.0]),
+                            ([split_x, splitter_y + 2.0], [0.0, 1.0]),
+                            ([split_x + 2.0, splitter_y], [1.0, 0.0]),
+                        ]
+                    };
+
+                    for (bi, (b_item, b_rate, b_node)) in branches.iter().enumerate() {
+                        let (bw, bh) = b_sizes[bi];
+                        let b_top = branches_top + (max_bh - bh);
+                        let b_res = place_planar_node(
+                            b_node,
+                            bx,
+                            b_top,
+                            bw,
+                            &mut bp,
+                            &mut pending_belts,
+                            &mut warnings,
+                            cfg,
+                        );
+                        if let Some((in_it, in_r, target_port)) = b_res.open_input {
+                            let (s_pos, s_dir) = split_slots[bi];
+                            pending_belts.push(PendingBelt {
+                                tier: choose_belt_tier(in_r, cfg.max_belt, &mut warnings, in_it),
+                                start: PortRef {
+                                    building_id: split_id,
+                                    anchor: PortAnchor::directed(s_pos, s_dir),
+                                },
+                                end: target_port,
+                                rate_per_min: in_r,
+                                item: in_it,
+                                is_intra_group: false,
+                            });
+                        }
+                        row_outputs.push((*b_item, *b_rate, b_res.output));
+                        bx += bw + PLANAR_COL_GAP;
+                    }
                 }
             }
+            cur_x += gw + PLANAR_COL_GAP;
         }
-        cur_x += gw + PLANAR_COL_GAP;
-    }
 
-    if cfg.include_containers && !final_outputs.is_empty() {
-        let max_y = final_outputs
-            .iter()
-            .map(|(_, _, p)| p.anchor.pos[1])
-            .fold(0.0_f32, f32::max);
-        let cont_y = max_y + 11.0;
-        let mut prev_x = f32::NEG_INFINITY;
-        for &(item, rate, out_port) in &final_outputs {
-            let mut cx = snap2(out_port.anchor.pos[0]);
-            if cx < prev_x + 8.0 {
-                cx = prev_x + 8.0;
-            }
-            prev_x = cx;
-            let cont_id = bp.alloc_id();
-            let is_fluid = item.is_fluid();
-            let (cont_kind, port_offset_y) = if is_fluid {
-                (BuildingKind::FluidBuffer, -3.0)
-            } else {
-                (BuildingKind::StorageContainer, -5.0)
-            };
-            bp.buildings.push(PlacedBuilding {
-                id: cont_id,
-                kind: cont_kind,
-                x: cx,
-                y: cont_y,
-                rotation: Rotation::Deg0,
-                recipe: None,
-                clock_pct: 100.0,
-                node_purity: None,
-            });
-            pending_belts.push(PendingBelt {
-                tier: if is_fluid {
-                    BeltTier::Mk1
+        let mut row_bottom = cur_row_y + row_max_h;
+        if cfg.include_containers && !row_outputs.is_empty() {
+            let max_y = row_outputs
+                .iter()
+                .map(|(_, _, p)| p.anchor.pos[1])
+                .fold(row_bottom, f32::max);
+            let cont_y = max_y + 11.0;
+            let mut prev_x = f32::NEG_INFINITY;
+            for &(item, rate, out_port) in &row_outputs {
+                let mut cx = snap2(out_port.anchor.pos[0]);
+                if cx < prev_x + 8.0 {
+                    cx = prev_x + 8.0;
+                }
+                prev_x = cx;
+                let cont_id = bp.alloc_id();
+                let is_fluid = item.is_fluid();
+                let (cont_kind, port_offset_y) = if is_fluid {
+                    (BuildingKind::FluidBuffer, -3.0)
                 } else {
-                    choose_belt_tier(rate, cfg.max_belt, &mut warnings, item)
-                },
-                start: out_port,
-                end: PortRef {
-                    building_id: cont_id,
-                    anchor: PortAnchor::directed([cx, cont_y + port_offset_y], [0.0, -1.0]),
-                },
-                rate_per_min: rate,
-                item,
-                is_intra_group: false,
-            });
+                    (BuildingKind::StorageContainer, -5.0)
+                };
+                bp.buildings.push(PlacedBuilding {
+                    id: cont_id,
+                    kind: cont_kind,
+                    x: cx,
+                    y: cont_y,
+                    rotation: Rotation::Deg0,
+                    recipe: None,
+                    clock_pct: 100.0,
+                    node_purity: None,
+                });
+                pending_belts.push(PendingBelt {
+                    tier: if is_fluid {
+                        BeltTier::Mk1
+                    } else {
+                        choose_belt_tier(rate, cfg.max_belt, &mut warnings, item)
+                    },
+                    start: out_port,
+                    end: PortRef {
+                        building_id: cont_id,
+                        anchor: PortAnchor::directed([cx, cont_y + port_offset_y], [0.0, -1.0]),
+                    },
+                    rate_per_min: rate,
+                    item,
+                    is_intra_group: false,
+                });
+            }
+            row_bottom = cont_y + 7.0;
         }
+        cur_row_y = snap2_up(row_bottom + 14.0);
     }
 
     let mut reserved_stubs: HashSet<(i32, i32)> = HashSet::new();
@@ -4528,6 +4962,16 @@ fn solve_planar_modular(
                 stage: "Routing conveyors & pipes...".to_string(),
                 detail: format!("{} / {} conduits", ci + 1, total_conduits),
             });
+        }
+    }
+
+    // In Vertical mode, if the planar/mega-factory is still wider than tall,
+    // rotate the entire routed blueprint 90° CCW so it flows cleanly Left -> Right as a tall vertical layout.
+    if cfg.layout_mode == LayoutMode::Vertical {
+        if let Some((min_x, min_y, max_x, max_y)) = bp.bounding_box_m() {
+            if (max_x - min_x) > (max_y - min_y) * 1.05 {
+                bp.rotate_ccw_90();
+            }
         }
     }
 
@@ -5446,6 +5890,247 @@ mod tests {
             overlaps.is_empty(),
             "Smart Plating 20/m with no-overlap should have 0 stacked overlaps, got {}",
             overlaps.len()
+        );
+    }
+
+    #[test]
+    fn test_layout_modes_horizontal_square_vertical() {
+        let base = OptimizerConfig {
+            name: "Smart Plating 16/m".to_string(),
+            targets: vec![(ItemId::SmartPlating, 16.0)],
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk3,
+            max_pipe: PipeTier::Mk1,
+            underclock_symmetric: true,
+            allow_belt_overlap: false,
+            ..Default::default()
+        };
+
+        let mut cfg_h = base.clone();
+        cfg_h.layout_mode = LayoutMode::Horizontal;
+        let res_h = solve_and_generate(&cfg_h).expect("horizontal");
+        assert_clean_layout(&res_h.blueprint, "SmartPlating Horizontal");
+        let (hx0, hy0, hx1, hy1) = res_h.blueprint.bounding_box_m().unwrap();
+        let hw = hx1 - hx0;
+        let hh = hy1 - hy0;
+
+        let mut cfg_sq = base.clone();
+        cfg_sq.layout_mode = LayoutMode::Square;
+        let res_sq = solve_and_generate(&cfg_sq).expect("square");
+        assert_clean_layout(&res_sq.blueprint, "SmartPlating Square");
+        assert!(
+            find_conduit_crossings(&res_sq.blueprint.belts, &res_sq.blueprint.pipes).is_empty(),
+            "Square no-overlap mode should preserve 0 bridges"
+        );
+        let (sx0, sy0, sx1, sy1) = res_sq.blueprint.bounding_box_m().unwrap();
+        let sw = sx1 - sx0;
+        let sh = sy1 - sy0;
+        assert!(
+            sw < hw * 0.75,
+            "Square mode ({sw:.0}x{sh:.0}) should be much narrower than Horizontal ({hw:.0}x{hh:.0})"
+        );
+
+        let mut cfg_v = base;
+        cfg_v.layout_mode = LayoutMode::Vertical;
+        let res_v = solve_and_generate(&cfg_v).expect("vertical");
+        assert_clean_layout(&res_v.blueprint, "SmartPlating Vertical");
+        assert!(
+            find_conduit_crossings(&res_v.blueprint.belts, &res_v.blueprint.pipes).is_empty(),
+            "Vertical no-overlap mode should preserve 0 bridges"
+        );
+        let (vx0, vy0, vx1, vy1) = res_v.blueprint.bounding_box_m().unwrap();
+        let vw = vx1 - vx0;
+        let vh = vy1 - vy0;
+        assert!(
+            vh > vw * 1.5,
+            "Vertical mode ({vw:.0}x{vh:.0}) should be tall & narrow"
+        );
+
+        // Layered mode in Vertical rotates cleanly (0 overlaps, 0 clips, taller than wide)
+        let cfg_lv = OptimizerConfig {
+            name: "Iron Ingot 480 Vertical".to_string(),
+            targets: vec![(ItemId::IronIngot, 480.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Normal,
+            max_belt: BeltTier::Mk5,
+            layout_mode: LayoutMode::Vertical,
+            allow_belt_overlap: true,
+            ..Default::default()
+        };
+        let res_lv = solve_and_generate(&cfg_lv).expect("layered vertical");
+        assert_clean_layout(&res_lv.blueprint, "Iron Ingot 480 Vertical");
+        let (lx0, ly0, lx1, ly1) = res_lv.blueprint.bounding_box_m().unwrap();
+        assert!(
+            (ly1 - ly0) >= (lx1 - lx0),
+            "Layered vertical should be at least as tall as wide ({:.0}x{:.0})",
+            lx1 - lx0,
+            ly1 - ly0
+        );
+    }
+
+    #[test]
+    fn test_nqp_20_layout_modes_and_full_foundations() {
+        // Exact mega-factory from user screenshot: 20 NQP/m, Pure, Mk.6 belt, Mk.2 pipe, OC on
+        let base = OptimizerConfig {
+            name: "20 NQP".to_string(),
+            targets: vec![(ItemId::NeuralQuantumProcessor, 20.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Pure,
+            max_belt: BeltTier::Mk6,
+            max_pipe: PipeTier::Mk2,
+            underclock_symmetric: true,
+            allow_belt_overlap: true,
+            use_overclock: true,
+            ..Default::default()
+        };
+
+        let mut cfg_h = base.clone();
+        cfg_h.layout_mode = LayoutMode::Horizontal;
+        let res_h = solve_and_generate(&cfg_h).expect("20 NQP Horizontal");
+        let (hx0, hy0, hx1, hy1) = res_h.blueprint.bounding_box_m().unwrap();
+        let hw = hx1 - hx0;
+        let hh = hy1 - hy0;
+
+        let mut cfg_sq = base.clone();
+        cfg_sq.layout_mode = LayoutMode::Square;
+        let res_sq = solve_and_generate(&cfg_sq).expect("20 NQP Square");
+        assert!(
+            res_sq.blueprint.find_overlapping_ids().is_empty(),
+            "20 NQP Square must have 0 overlapping buildings"
+        );
+        let (sx0, sy0, sx1, sy1) = res_sq.blueprint.bounding_box_m().unwrap();
+        let sw = sx1 - sx0;
+        let sh = sy1 - sy0;
+        assert!(
+            sw < hw * 0.85,
+            "20 NQP Square ({sw:.0}x{sh:.0}) should be meaningfully narrower than Horizontal ({hw:.0}x{hh:.0})"
+        );
+        // Full solid rectangular foundations
+        let fx0 = (sx0 / FOUNDATION_SIZE_M).floor() as i32;
+        let fy0 = (sy0 / FOUNDATION_SIZE_M).floor() as i32;
+        let fx1 = ((sx1 - 0.01) / FOUNDATION_SIZE_M).floor() as i32;
+        let fy1 = ((sy1 - 0.01) / FOUNDATION_SIZE_M).floor() as i32;
+        let expected_foundations = ((fx1 - fx0 + 1) * (fy1 - fy0 + 1)) as usize;
+        assert_eq!(
+            res_sq.blueprint.foundations.len(),
+            expected_foundations,
+            "Foundations should form a complete solid rectangle"
+        );
+
+        let mut cfg_v = base;
+        cfg_v.layout_mode = LayoutMode::Vertical;
+        let res_v = solve_and_generate(&cfg_v).expect("20 NQP Vertical");
+        assert!(
+            res_v.blueprint.find_overlapping_ids().is_empty(),
+            "20 NQP Vertical must have 0 overlapping buildings"
+        );
+        let (vx0, vy0, vx1, vy1) = res_v.blueprint.bounding_box_m().unwrap();
+        let vw = vx1 - vx0;
+        let vh = vy1 - vy0;
+        assert!(
+            vh > vw * 1.2,
+            "20 NQP Vertical ({vw:.0}x{vh:.0}) must be taller than wide"
+        );
+    }
+
+    #[test]
+    fn test_nqp_20_no_overlap_zero_stacked_and_zero_bridges() {
+        // Exact mega-factory from user screenshot: 20 NQP/m, Pure, Mk.6 belt, Mk.2 pipe,
+        // Square layout, OC OFF, Allow conveyor overlap / bridges OFF
+        let cfg = OptimizerConfig {
+            name: "20 NQP No-Overlap".to_string(),
+            targets: vec![(ItemId::NeuralQuantumProcessor, 20.0)],
+            allowed_buildings: all_allowed(),
+            node_purity: NodePurity::Pure,
+            max_belt: BeltTier::Mk6,
+            max_pipe: PipeTier::Mk2,
+            layout_mode: LayoutMode::Square,
+            underclock_symmetric: true,
+            allow_belt_overlap: false,
+            use_overclock: false,
+            ..Default::default()
+        };
+        let res = solve_and_generate(&cfg).expect("20 NQP no-overlap");
+        let bp = &res.blueprint;
+        let bld_overlaps = bp.find_overlapping_ids();
+        let stacked = find_conduit_collinear_overlaps(&bp.belts, &bp.pipes);
+        let bridges = find_conduit_crossings(&bp.belts, &bp.pipes);
+        let clip_belts = blueprint_clipping_belts(bp);
+        let clip_pipes = blueprint_clipping_pipes(bp);
+        assert!(
+            bld_overlaps.is_empty(),
+            "20 NQP No-Overlap must have 0 building overlaps (got {})",
+            bld_overlaps.len()
+        );
+        assert!(
+            clip_belts.is_empty() && clip_pipes.is_empty(),
+            "20 NQP No-Overlap must have 0 conduit clips (belts={}, pipes={})",
+            clip_belts.len(),
+            clip_pipes.len()
+        );
+        assert!(
+            stacked.is_empty(),
+            "20 NQP No-Overlap must have 0 stacked overlaps (got {})",
+            stacked.len()
+        );
+        assert!(
+            bridges.is_empty(),
+            "20 NQP No-Overlap must have 0 bridges (got {})",
+            bridges.len()
+        );
+
+        // Also verify compact shared-manifold mode (allow_belt_overlap = true) has 0 stacked overlaps & 0 clips
+        let mut cfg_compact = cfg;
+        cfg_compact.allow_belt_overlap = true;
+        let res_c = solve_and_generate(&cfg_compact).expect("20 NQP compact");
+        let bp_c = &res_c.blueprint;
+        let c_stacked = find_conduit_collinear_overlaps(&bp_c.belts, &bp_c.pipes);
+        let c_bld = bp_c.find_overlapping_ids();
+        let c_clip_b = blueprint_clipping_belts(bp_c);
+        let c_clip_p = blueprint_clipping_pipes(bp_c);
+        assert!(
+            c_bld.is_empty(),
+            "20 NQP Compact must have 0 building overlaps (got {})",
+            c_bld.len()
+        );
+        assert!(
+            c_clip_b.is_empty() && c_clip_p.is_empty(),
+            "20 NQP Compact must have 0 conduit clips (belts={}, pipes={})",
+            c_clip_b.len(),
+            c_clip_p.len()
+        );
+        assert!(
+            c_stacked.is_empty(),
+            "20 NQP Compact must have 0 stacked overlaps (got {})",
+            c_stacked.len()
+        );
+
+        // Also test with default allowed_buildings (Miner Mk.1 only!) as in the app startup state
+        let cfg_mk1 = OptimizerConfig {
+            name: "20 NQP Mk1 No-Overlap".to_string(),
+            targets: vec![(ItemId::NeuralQuantumProcessor, 20.0)],
+            node_purity: NodePurity::Pure,
+            max_belt: BeltTier::Mk6,
+            max_pipe: PipeTier::Mk2,
+            layout_mode: LayoutMode::Square,
+            underclock_symmetric: true,
+            allow_belt_overlap: false,
+            use_overclock: false,
+            ..Default::default()
+        };
+        let res_mk1 = solve_and_generate(&cfg_mk1).expect("20 NQP Mk1 no-overlap");
+        let bp_mk1 = &res_mk1.blueprint;
+        let mk1_bridges = find_conduit_crossings(&bp_mk1.belts, &bp_mk1.pipes);
+        let mk1_stacked = find_conduit_collinear_overlaps(&bp_mk1.belts, &bp_mk1.pipes);
+        assert!(
+            mk1_stacked.is_empty(),
+            "20 NQP Mk1 No-Overlap must have 0 stacked overlaps (got {})",
+            mk1_stacked.len()
+        );
+        assert!(
+            mk1_bridges.is_empty(),
+            "20 NQP Mk1 No-Overlap must have 0 bridges (got {})",
+            mk1_bridges.len()
         );
     }
 }

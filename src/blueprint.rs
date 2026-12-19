@@ -25,6 +25,15 @@ impl Rotation {
         }
     }
 
+    pub fn rotate_ccw(self) -> Self {
+        match self {
+            Rotation::Deg0 => Rotation::Deg270,
+            Rotation::Deg90 => Rotation::Deg0,
+            Rotation::Deg180 => Rotation::Deg90,
+            Rotation::Deg270 => Rotation::Deg180,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Rotation::Deg0 => "0° (South)",
@@ -598,6 +607,52 @@ impl Blueprint {
             item_production,
             item_balance,
         }
+    }
+    /// Rotates the entire blueprint 90° counter-clockwise (`(x, y) -> (y, -x)`),
+    /// turning a wide Top->Bottom factory into a tall Left->Right vertical layout
+    /// while preserving exact port-to-conduit alignment and shifting coordinates positive.
+    pub fn rotate_ccw_90(&mut self) {
+        for b in &mut self.buildings {
+            let (nx, ny) = (b.y, -b.x);
+            b.x = nx;
+            b.y = ny;
+            b.rotation = b.rotation.rotate_ccw();
+        }
+        for belt in &mut self.belts {
+            for p in &mut belt.points {
+                let (nx, ny) = (p[1], -p[0]);
+                p[0] = nx;
+                p[1] = ny;
+            }
+        }
+        for pipe in &mut self.pipes {
+            for p in &mut pipe.points {
+                let (nx, ny) = (p[1], -p[0]);
+                p[0] = nx;
+                p[1] = ny;
+            }
+        }
+        if let Some((min_x, min_y, _, _)) = self.bounding_box_m() {
+            let shift_x = ((8.0 - min_x) / 2.0).round() * 2.0;
+            let shift_y = ((8.0 - min_y) / 2.0).round() * 2.0;
+            for b in &mut self.buildings {
+                b.x += shift_x;
+                b.y += shift_y;
+            }
+            for belt in &mut self.belts {
+                for p in &mut belt.points {
+                    p[0] += shift_x;
+                    p[1] += shift_y;
+                }
+            }
+            for pipe in &mut self.pipes {
+                for p in &mut pipe.points {
+                    p[0] += shift_x;
+                    p[1] += shift_y;
+                }
+            }
+        }
+        self.foundations.clear();
     }
 }
 

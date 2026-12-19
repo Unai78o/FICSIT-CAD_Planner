@@ -343,6 +343,11 @@ impl IconCache {
         }
     }
 
+    /// Returns the loaded `TextureId` if already uploaded, without queuing a new request.
+    pub fn get_loaded(&self, key: IconKey) -> Option<egui::TextureId> {
+        self.textures.get(&key).map(|h| h.id())
+    }
+
     /// Returns the loaded `TextureId` if ready, or queues a background load/download once.
     pub fn get_or_request(&mut self, key: IconKey) -> Option<egui::TextureId> {
         if let Some(handle) = self.textures.get(&key) {

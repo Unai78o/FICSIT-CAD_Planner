@@ -9,7 +9,7 @@ use crate::game_data::{
 use crate::icons::{IconCache, IconKey};
 use crate::optimizer::{
     best_allowed_miner, preset_configs, solve_and_generate, solve_and_generate_with_progress,
-    OptimizationResult, OptimizerConfig, OptimizerProgress,
+    LayoutMode, OptimizationResult, OptimizerConfig, OptimizerProgress,
 };
 use crate::router::{
     find_conduit_collinear_overlaps, find_conduit_crossings, route_conduit, slide_belt_segment,
@@ -42,6 +42,39 @@ struct BlueprintAnalysisCache {
     crossings: Vec<[f32; 2]>,
     stacked_count: usize,
     overlaps: HashSet<u64>,
+    /// Merged rectangular foundation blocks `(fx0, fy0, fx1, fy1)` for ultra-fast zoomed-out rendering.
+    foundation_rects: Vec<(i32, i32, i32, i32)>,
+}
+
+fn merge_foundation_rects(foundations: &HashSet<(i32, i32)>) -> Vec<(i32, i32, i32, i32)> {
+    if foundations.is_empty() {
+        return Vec::new();
+    }
+    let mut cells: Vec<(i32, i32)> = foundations.iter().map(|&(fx, fy)| (fy, fx)).collect();
+    cells.sort_unstable();
+    let mut h_runs: Vec<(i32, i32, i32)> = Vec::new();
+    for (fy, fx) in cells {
+        if let Some(last) = h_runs.last_mut() {
+            if last.0 == fy && last.2 + 1 == fx {
+                last.2 = fx;
+                continue;
+            }
+        }
+        h_runs.push((fy, fx, fx));
+    }
+    // Sort by (x0, x1, y) to merge identical horizontal spans vertically into rectangles
+    h_runs.sort_unstable_by_key(|&(fy, x0, x1)| (x0, x1, fy));
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for (fy, x0, x1) in h_runs {
+        if let Some(last) = rects.last_mut() {
+            if last.0 == x0 && last.2 == x1 && last.3 + 1 == fy {
+                last.3 = fy;
+                continue;
+            }
+        }
+        rects.push((x0, fy, x1, fy));
+    }
+    rects
 }
 
 fn blueprint_fingerprint(bp: &Blueprint) -> u64 {
@@ -88,12 +121,14 @@ impl BlueprintAnalysisCache {
         let crossings = find_conduit_crossings(&bp.belts, &bp.pipes);
         let stacked_count = find_conduit_collinear_overlaps(&bp.belts, &bp.pipes).len();
         let overlaps = bp.find_overlapping_ids();
+        let foundation_rects = merge_foundation_rects(&bp.foundations);
         Self {
             fingerprint,
             stats,
             crossings,
             stacked_count,
             overlaps,
+            foundation_rects,
         }
     }
 }
@@ -198,6 +233,11 @@ pub struct PlannerApp {
 
     // Official game icons (on-demand download + local icons/ cache)
     icon_cache: IconCache,
+
+    // Real-time conveyor & pipe flow simulator
+    sim_playing: bool,
+    sim_speed: f32,
+    sim_time: f64,
 }
 
 impl PlannerApp {
@@ -266,6 +306,9 @@ impl PlannerApp {
             update_install_stage: None,
             update_install_error: None,
             icon_cache: IconCache::new(cc.egui_ctx.clone()),
+            sim_playing: true,
+            sim_speed: 1.0,
+            sim_time: 0.0,
         }
     }
 
@@ -586,6 +629,24 @@ impl eframe::App for PlannerApp {
         self.ensure_blueprint_cache();
         self.handle_shortcuts(ctx);
 
+        // Advance real-time conveyor & pipe flow simulator (zero CPU when paused)
+        if self.sim_playing && (!self.blueprint.belts.is_empty() || !self.blueprint.pipes.is_empty())
+        {
+            let dt = (ctx.input(|i| i.unstable_dt) as f64).clamp(0.0, 0.1);
+            self.sim_time += dt * (self.sim_speed as f64);
+            for belt in &self.blueprint.belts {
+                if let Some(it) = belt.item.or_else(|| self.infer_belt_item(belt)) {
+                    let _ = self.icon_cache.get_or_request(IconKey::Item(it));
+                }
+            }
+            for pipe in &self.blueprint.pipes {
+                if let Some(fl) = pipe.fluid.or_else(|| self.infer_pipe_fluid(pipe)) {
+                    let _ = self.icon_cache.get_or_request(IconKey::Item(fl));
+                }
+            }
+            ctx.request_repaint();
+        }
+
         // Top toolbar
         egui::TopBottomPanel::top("top_bar")
             .exact_height(46.0)
@@ -661,6 +722,46 @@ impl eframe::App for PlannerApp {
 
                     if ui.button("Center").clicked() {
                         self.needs_center_on_first_frame = true;
+                    }
+
+                    ui.separator();
+                    let sim_btn = egui::Button::new(
+                        egui::RichText::new(if self.sim_playing {
+                            "Flow Sim: ON"
+                        } else {
+                            "Flow Sim: OFF"
+                        })
+                        .size(12.0)
+                        .strong()
+                        .color(if self.sim_playing {
+                            Color32::from_rgb(16, 22, 18)
+                        } else {
+                            Color32::from_rgb(190, 202, 220)
+                        }),
+                    )
+                    .fill(if self.sim_playing {
+                        Color32::from_rgb(92, 214, 138)
+                    } else {
+                        Color32::from_rgb(42, 50, 64)
+                    });
+                    if ui
+                        .add(sim_btn)
+                        .on_hover_text(
+                            "Toggle live animated item & liquid flow along conveyors and pipes",
+                        )
+                        .clicked()
+                    {
+                        self.sim_playing = !self.sim_playing;
+                    }
+                    if self.sim_playing {
+                        for &(spd, lbl) in &[(0.5_f32, "0.5x"), (1.0, "1x"), (2.0, "2x")] {
+                            if ui
+                                .selectable_label((self.sim_speed - spd).abs() < 0.05, lbl)
+                                .clicked()
+                            {
+                                self.sim_speed = spd;
+                            }
+                        }
                     }
                 });
             });
@@ -1113,6 +1214,7 @@ impl PlannerApp {
             self.opt_config.use_overclock,
             self.opt_config.max_power_shards,
             self.opt_config.allow_belt_overlap,
+            self.opt_config.layout_mode,
         );
         let is_generating = self.opt_job_rx.is_some();
         for (label, cfg) in presets {
@@ -1303,6 +1405,17 @@ impl PlannerApp {
             .show_ui(ui, |ui| {
                 for p in PipeTier::ALL {
                     ui.selectable_value(&mut self.opt_config.max_pipe, p, p.label());
+                }
+            });
+
+        egui::ComboBox::from_id_salt("opt_layout_combo")
+            .selected_text(format!(
+                "Layout: {}",
+                self.opt_config.layout_mode.short_label()
+            ))
+            .show_ui(ui, |ui| {
+                for m in LayoutMode::ALL {
+                    ui.selectable_value(&mut self.opt_config.layout_mode, m, m.label());
                 }
             });
 
@@ -2545,33 +2658,45 @@ impl PlannerApp {
         let fx1 = (bot_right_w.x / FOUNDATION_SIZE_M).ceil() as i32 + 1;
         let fy1 = (bot_right_w.y / FOUNDATION_SIZE_M).ceil() as i32 + 1;
 
-        for &(fx, fy) in &self.blueprint.foundations {
-            if fx < fx0 || fx > fx1 || fy < fy0 || fy > fy1 {
-                continue;
-            }
-            let (x0, y0, x1, y1) = Blueprint::foundation_rect_m(fx, fy);
-            let p0 = self.world_to_screen(rect, x0, y0);
-            let p1 = self.world_to_screen(rect, x1, y1);
-            let f_rect = Rect::from_min_max(p0, p1);
-            let f_stroke = if self.px_per_m >= 2.0 {
-                Stroke::new(1.2_f32, Color32::from_rgb(76, 90, 110))
-            } else {
-                Stroke::NONE
-            };
-            painter.rect(
-                f_rect,
-                Rounding::same(if self.px_per_m >= 2.0 { 2.0 } else { 0.0 }),
-                Color32::from_rgb(38, 46, 58),
-                f_stroke,
-            );
-            if self.px_per_m >= 9.0 {
-                painter.text(
-                    p0 + Vec2::new(4.0, 3.0),
-                    Align2::LEFT_TOP,
-                    format!("F{},{}", fx, fy),
-                    FontId::monospace(10.5),
-                    Color32::from_rgb(105, 120, 142),
+        if self.px_per_m < 2.0 {
+            for &(rx0, ry0, rx1, ry1) in &self.bp_cache.foundation_rects {
+                if rx1 < fx0 || rx0 > fx1 || ry1 < fy0 || ry0 > fy1 {
+                    continue;
+                }
+                let (x0, y0, _, _) = Blueprint::foundation_rect_m(rx0, ry0);
+                let (_, _, x1, y1) = Blueprint::foundation_rect_m(rx1, ry1);
+                let p0 = self.world_to_screen(rect, x0, y0);
+                let p1 = self.world_to_screen(rect, x1, y1);
+                painter.rect_filled(
+                    Rect::from_min_max(p0, p1),
+                    Rounding::ZERO,
+                    Color32::from_rgb(38, 46, 58),
                 );
+            }
+        } else {
+            for &(fx, fy) in &self.blueprint.foundations {
+                if fx < fx0 || fx > fx1 || fy < fy0 || fy > fy1 {
+                    continue;
+                }
+                let (x0, y0, x1, y1) = Blueprint::foundation_rect_m(fx, fy);
+                let p0 = self.world_to_screen(rect, x0, y0);
+                let p1 = self.world_to_screen(rect, x1, y1);
+                let f_rect = Rect::from_min_max(p0, p1);
+                painter.rect(
+                    f_rect,
+                    Rounding::same(2.0),
+                    Color32::from_rgb(38, 46, 58),
+                    Stroke::new(1.2_f32, Color32::from_rgb(76, 90, 110)),
+                );
+                if self.px_per_m >= 9.0 {
+                    painter.text(
+                        p0 + Vec2::new(4.0, 3.0),
+                        Align2::LEFT_TOP,
+                        format!("F{},{}", fx, fy),
+                        FontId::monospace(10.5),
+                        Color32::from_rgb(105, 120, 142),
+                    );
+                }
             }
         }
 
@@ -3534,6 +3659,10 @@ impl PlannerApp {
             }
         }
 
+        if self.sim_playing {
+            self.draw_belt_flow_items(painter, rect, belt, dimmed);
+        }
+
         if self.px_per_m >= 8.0 && (best_seg_len >= 26.0 || belt.rate_per_min.is_some()) {
             let label = if let Some(rate) = belt.rate_per_min {
                 format!("{} · {:.0}/m", belt.tier.short_label(), rate)
@@ -3732,6 +3861,10 @@ impl PlannerApp {
             }
         }
 
+        if self.sim_playing {
+            self.draw_pipe_flow_simulation(painter, rect, pipe, width, dimmed);
+        }
+
         // 5. Rounded fluid badge
         if self.px_per_m >= 7.5 && (best_seg_len >= 28.0 || pipe.rate_per_min.is_some()) {
             let label = if let Some(rate) = pipe.rate_per_min {
@@ -3792,6 +3925,225 @@ impl PlannerApp {
                     5.8,
                     Stroke::new(2.2_f32, Color32::from_rgb(42, 198, 224)),
                 );
+            }
+        }
+    }
+
+    fn infer_belt_item(&self, belt: &BeltSegment) -> Option<ItemId> {
+        let from_id = belt.from_building?;
+        let b = self.blueprint.buildings.iter().find(|b| b.id == from_id)?;
+        let rec_id = b.recipe?;
+        let rec = recipe_by_id(rec_id);
+        if !rec.output.0.is_fluid() {
+            return Some(rec.output.0);
+        }
+        rec.byproduct
+            .filter(|(it, _)| !it.is_fluid())
+            .map(|(it, _)| it)
+    }
+
+    fn infer_pipe_fluid(&self, pipe: &PipeSegment) -> Option<ItemId> {
+        let from_id = pipe.from_building?;
+        let b = self.blueprint.buildings.iter().find(|b| b.id == from_id)?;
+        let rec_id = b.recipe?;
+        let rec = recipe_by_id(rec_id);
+        if rec.output.0.is_fluid() {
+            return Some(rec.output.0);
+        }
+        rec.byproduct
+            .filter(|(it, _)| it.is_fluid())
+            .map(|(it, _)| it)
+    }
+
+    fn draw_belt_flow_items(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        belt: &BeltSegment,
+        dimmed: bool,
+    ) {
+        let total_len = polyline_length(&belt.points);
+        if total_len < 1.2 {
+            return;
+        }
+        let item_opt = belt.item.or_else(|| self.infer_belt_item(belt));
+        let speed_m_s: f32 = match belt.tier {
+            BeltTier::Mk1 => 2.2,
+            BeltTier::Mk2 => 3.4,
+            BeltTier::Mk3 => 5.0,
+            BeltTier::Mk4 => 6.8,
+            BeltTier::Mk5 => 9.0,
+            BeltTier::Mk6 => 11.5,
+        };
+        let load = belt
+            .rate_per_min
+            .map(|r| (r / belt.tier.capacity_per_min()).clamp(0.18, 1.0))
+            .unwrap_or(0.65);
+        let base_spacing = (2.1 / load.sqrt()).clamp(1.75, 5.2);
+        let min_screen_px = if self.px_per_m >= 5.0 { 16.0 } else { 9.0 };
+        let spacing = base_spacing.max(min_screen_px / self.px_per_m.max(0.5));
+
+        let offset = ((self.sim_time as f32 * speed_m_s) % spacing + spacing) % spacing;
+        let clip = rect.expand(22.0);
+        let alpha = if dimmed { 75 } else { 245 };
+
+        let mut d = 0.55 + offset;
+        while d < total_len - 0.55 {
+            if let Some(wpos) = sample_polyline_at(&belt.points, d) {
+                let sp = self.world_to_screen(rect, wpos[0], wpos[1]);
+                if clip.contains(sp) {
+                    if let Some(item) = item_opt {
+                        if self.px_per_m >= 4.8 {
+                            let icon_sz = (self.px_per_m * 0.92).clamp(9.0, 18.0);
+                            let r_bg = icon_sz * 0.56;
+                            painter.circle_filled(
+                                sp,
+                                r_bg,
+                                Color32::from_rgba_unmultiplied(15, 20, 28, alpha),
+                            );
+                            painter.circle_stroke(
+                                sp,
+                                r_bg,
+                                Stroke::new(
+                                    0.9_f32,
+                                    Color32::from_rgba_unmultiplied(
+                                        210,
+                                        224,
+                                        242,
+                                        if dimmed { 40 } else { 150 },
+                                    ),
+                                ),
+                            );
+                            let icon_rect = Rect::from_center_size(sp, Vec2::splat(icon_sz));
+                            if let Some(tex_id) = self.icon_cache.get_loaded(IconKey::Item(item)) {
+                                painter.image(
+                                    tex_id,
+                                    icon_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                                );
+                            } else {
+                                draw_item_icon(painter, icon_rect, item);
+                            }
+                        } else {
+                            let col = item_flow_dot_color(item);
+                            let r = (self.px_per_m * 0.42).clamp(1.7, 3.2);
+                            painter.circle_filled(
+                                sp,
+                                r,
+                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
+                            );
+                        }
+                    } else {
+                        let col = belt_color(belt.tier);
+                        let r = (self.px_per_m * 0.28).clamp(1.8, 3.8);
+                        painter.circle_filled(
+                            sp,
+                            r,
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
+                        );
+                    }
+                }
+            }
+            d += spacing;
+        }
+    }
+
+    fn draw_pipe_flow_simulation(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        pipe: &PipeSegment,
+        pipe_width: f32,
+        dimmed: bool,
+    ) {
+        let total_len = polyline_length(&pipe.points);
+        if total_len < 1.2 {
+            return;
+        }
+        let fluid_opt = pipe.fluid.or_else(|| self.infer_pipe_fluid(pipe));
+        let fl_col = fluid_opt
+            .map(fluid_flow_color)
+            .unwrap_or_else(|| Color32::from_rgb(86, 218, 250));
+        let load = pipe
+            .rate_per_min
+            .map(|r| (r / pipe.tier.capacity_per_min()).clamp(0.2, 1.0))
+            .unwrap_or(0.7);
+        let base_speed = match pipe.tier {
+            PipeTier::Mk1 => 3.2_f32,
+            PipeTier::Mk2 => 5.6_f32,
+        };
+        let speed = base_speed * (0.45 + 0.55 * load);
+        let clip = rect.expand(24.0);
+        let alpha = if dimmed { 70 } else { 235 };
+
+        // 1. Animated flowing liquid slugs inside the pipe tube
+        let slug_spacing = (4.2_f32).max(16.0 / self.px_per_m.max(0.5));
+        let slug_len = (slug_spacing * (0.36 + 0.16 * load)).clamp(0.9, 2.8);
+        let slug_offset =
+            ((self.sim_time as f32 * speed) % slug_spacing + slug_spacing) % slug_spacing;
+        let liquid_w = (pipe_width * 0.72).max(2.0);
+        let sheen_w = (pipe_width * 0.28).max(1.0);
+        let liquid_col = Color32::from_rgba_unmultiplied(fl_col.r(), fl_col.g(), fl_col.b(), alpha);
+        let sheen_col =
+            Color32::from_rgba_unmultiplied(245, 252, 255, if dimmed { 40 } else { 190 });
+
+        let mut d = slug_offset;
+        while d < total_len {
+            let s0 = (d - slug_len * 0.5).max(0.3);
+            let s1 = (d + slug_len * 0.5).min(total_len - 0.3);
+            if s1 > s0 + 0.15 {
+                if let (Some(w0), Some(w1)) = (
+                    sample_polyline_at(&pipe.points, s0),
+                    sample_polyline_at(&pipe.points, s1),
+                ) {
+                    let p0 = self.world_to_screen(rect, w0[0], w0[1]);
+                    let p1 = self.world_to_screen(rect, w1[0], w1[1]);
+                    if clip.contains(p0) || clip.contains(p1) {
+                        painter.line_segment([p0, p1], Stroke::new(liquid_w, liquid_col));
+                        painter.circle_filled(p0, liquid_w * 0.48, liquid_col);
+                        painter.circle_filled(p1, liquid_w * 0.48, liquid_col);
+                        painter.line_segment([p0, p1], Stroke::new(sheen_w, sheen_col));
+                    }
+                }
+            }
+            d += slug_spacing;
+        }
+
+        // 2. Mini real fluid icons gliding along the pipeline in glass indicator bubbles
+        if let Some(fluid) = fluid_opt {
+            if self.px_per_m >= 4.8 {
+                let icon_spacing = (6.8_f32).max(38.0 / self.px_per_m.max(0.5));
+                let icon_offset = ((self.sim_time as f32 * speed) % icon_spacing + icon_spacing)
+                    % icon_spacing;
+                let icon_sz = (self.px_per_m * 0.90).clamp(9.5, 17.5);
+                let r_bg = icon_sz * 0.58;
+                let mut di = 0.8 + icon_offset;
+                while di < total_len - 0.8 {
+                    if let Some(wpos) = sample_polyline_at(&pipe.points, di) {
+                        let sp = self.world_to_screen(rect, wpos[0], wpos[1]);
+                        if clip.contains(sp) {
+                            painter.circle_filled(
+                                sp,
+                                r_bg,
+                                Color32::from_rgba_unmultiplied(12, 22, 32, alpha),
+                            );
+                            painter.circle_stroke(sp, r_bg, Stroke::new(1.3_f32, liquid_col));
+                            let icon_rect = Rect::from_center_size(sp, Vec2::splat(icon_sz));
+                            if let Some(tex_id) = self.icon_cache.get_loaded(IconKey::Item(fluid)) {
+                                painter.image(
+                                    tex_id,
+                                    icon_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                                );
+                            } else {
+                                draw_item_icon(painter, icon_rect, fluid);
+                            }
+                        }
+                    }
+                    di += icon_spacing;
+                }
             }
         }
     }
@@ -3924,6 +4276,86 @@ impl PlannerApp {
                 }
             }
         }
+    }
+}
+
+fn polyline_length(pts: &[[f32; 2]]) -> f32 {
+    let mut sum = 0.0_f32;
+    for win in pts.windows(2) {
+        let dx = win[1][0] - win[0][0];
+        let dy = win[1][1] - win[0][1];
+        sum += (dx * dx + dy * dy).sqrt();
+    }
+    sum
+}
+
+fn sample_polyline_at(pts: &[[f32; 2]], dist: f32) -> Option<[f32; 2]> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut rem = dist.max(0.0);
+    for win in pts.windows(2) {
+        let dx = win[1][0] - win[0][0];
+        let dy = win[1][1] - win[0][1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-4 {
+            continue;
+        }
+        if rem <= len {
+            let t = rem / len;
+            return Some([win[0][0] + dx * t, win[0][1] + dy * t]);
+        }
+        rem -= len;
+    }
+    pts.last().copied()
+}
+
+fn fluid_flow_color(item: ItemId) -> Color32 {
+    match item {
+        ItemId::Water => Color32::from_rgb(66, 198, 255),
+        ItemId::CrudeOil => Color32::from_rgb(86, 82, 108),
+        ItemId::HeavyOilResidue => Color32::from_rgb(184, 78, 232),
+        ItemId::Fuel => Color32::from_rgb(252, 168, 56),
+        ItemId::Turbofuel => Color32::from_rgb(242, 74, 78),
+        ItemId::AluminaSolution => Color32::from_rgb(218, 236, 248),
+        ItemId::SulfuricAcid => Color32::from_rgb(242, 230, 68),
+        ItemId::NitricAcid => Color32::from_rgb(210, 244, 166),
+        ItemId::NitrogenGas => Color32::from_rgb(180, 238, 255),
+        ItemId::ExcitedPhotonicMatter => Color32::from_rgb(88, 246, 255),
+        ItemId::DarkMatterResidue => Color32::from_rgb(174, 82, 252),
+        _ => Color32::from_rgb(86, 218, 250),
+    }
+}
+
+fn item_flow_dot_color(item: ItemId) -> Color32 {
+    match item {
+        ItemId::IronOre | ItemId::IronIngot | ItemId::IronPlate | ItemId::IronRod => {
+            Color32::from_rgb(200, 212, 228)
+        }
+        ItemId::CopperOre | ItemId::CopperIngot | ItemId::Wire | ItemId::CopperSheet => {
+            Color32::from_rgb(242, 148, 84)
+        }
+        ItemId::Limestone | ItemId::Concrete => Color32::from_rgb(198, 198, 188),
+        ItemId::Coal | ItemId::SteelIngot | ItemId::SteelBeam | ItemId::SteelPipe => {
+            Color32::from_rgb(122, 136, 156)
+        }
+        ItemId::CateriumOre | ItemId::CateriumIngot | ItemId::Quickwire => {
+            Color32::from_rgb(248, 212, 78)
+        }
+        ItemId::Screw | ItemId::Plastic => Color32::from_rgb(82, 178, 252),
+        ItemId::CircuitBoard | ItemId::AILimiter | ItemId::Battery => {
+            Color32::from_rgb(86, 218, 134)
+        }
+        ItemId::ReinforcedIronPlate | ItemId::Rotor | ItemId::Motor | ItemId::SmartPlating => {
+            Color32::from_rgb(250, 164, 82)
+        }
+        ItemId::RawQuartz | ItemId::QuartzCrystal | ItemId::CrystalOscillator => {
+            Color32::from_rgb(238, 162, 245)
+        }
+        ItemId::SAM | ItemId::ReanimatedSAM | ItemId::DarkMatterCrystal => {
+            Color32::from_rgb(186, 98, 250)
+        }
+        _ => Color32::from_rgb(225, 232, 244),
     }
 }
 
